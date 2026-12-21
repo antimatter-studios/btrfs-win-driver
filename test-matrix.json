@@ -439,39 +439,6 @@
         }
       ]
     },
-    "rw-copy-on-write-file-refused": {
-      "status": "pending",
-      "image": "btrfs-content.img",
-      "_attempts": [],
-      "_notes": "Mounted with --rw, opening pattern.bin (an ordinary copy-on-write file) for writing is refused when it is opened, not later by the lazy writer; mounted again, it is unchanged.",
-      "recipe": [
-        {
-          "op": "build-btrfs-image"
-        },
-        {
-          "op": "ship-to-vm",
-          "src": "{image_dir}/{run_id}/btrfs-content.img",
-          "dest": "{vm.workdir}/btrfs-content.img"
-        },
-        {
-          "op": "win-overwrite-via-mount",
-          "path": "/pattern.bin",
-          "offset": "65530",
-          "content": "written through WinFsp, in place",
-          "expect": "refused",
-          "drive": "Z",
-          "extra": "--rw"
-        },
-        {
-          "op": "win-cat-via-mount",
-          "path": "/pattern.bin",
-          "expect_content": "__none__",
-          "expect_size": "3145728",
-          "expect_sha256": "ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9",
-          "drive": "Z"
-        }
-      ]
-    },
     "ro-mount-refuses-writes": {
       "status": "pending",
       "image": "btrfs-content.img",
@@ -508,7 +475,7 @@
       "status": "pending",
       "image": "btrfs-content.img",
       "_attempts": [],
-      "_notes": "Mounted with --rw, 29 bytes overwrite /pattern.bin (an ordinary copy-on-write file) across a 64 KiB boundary through WinFsp; mounted again read-only, the file is the pattern with exactly those bytes replaced. The hash is of that content.",
+      "_notes": "Mounted with --rw, 32 bytes overwrite /pattern.bin (an ordinary copy-on-write file) across a 64 KiB boundary through WinFsp, allocating new extents; mounted again read-only, the file is the pattern with exactly those bytes replaced. The hash is of that content.",
       "recipe": [
         {
           "op": "build-btrfs-image"
@@ -522,7 +489,7 @@
           "op": "win-overwrite-via-mount",
           "path": "/pattern.bin",
           "offset": "65530",
-          "content": "cow written through WinFsp",
+          "content": "written through WinFsp, in place",
           "expect": "written",
           "drive": "Z",
           "extra": "--rw"
@@ -532,7 +499,7 @@
           "path": "/pattern.bin",
           "expect_content": "__none__",
           "expect_size": "3145728",
-          "expect_sha256": "202d76e24c1a7261a34320c547c79f9fa2e3e4fbda4680dbe4ca3bf3fc61bc63",
+          "expect_sha256": "c3201ca465dba7b3199d45bb3bba2c4195c585c43a13a07c9ae151c224786a61",
           "drive": "Z"
         }
       ]
