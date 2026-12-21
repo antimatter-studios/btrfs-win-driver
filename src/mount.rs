@@ -13,17 +13,19 @@
 //! sees them.
 //!
 //! **Writes with `--rw`: in-place overwrites, creating empty files and
-//! directories, and truncating.** [`Mount::open_rw`] opens the volume
-//! with `Filesystem::mount_rw`. An overwrite is accepted exactly where
-//! rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file of the
-//! default subvolume, inside its current size, on unshared, uncompressed,
-//! allocated extents. [`Mount::create`] and [`Mount::mkdir`] add an
-//! empty regular file or directory to the default subvolume as one
-//! committed transaction, and [`Mount::truncate`] shrinks or extends a
-//! file of the default subvolume. Growing by writing past the end,
-//! renaming, deleting and writing an ordinary copy-on-write file are
-//! still refused. Each refusal is the reader's, passed on, so the driver
-//! never claims a write the format layer did not make.
+//! directories, truncating and renaming.** [`Mount::open_rw`] opens the
+//! volume with `Filesystem::mount_rw`. An overwrite is accepted exactly
+//! where rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file
+//! of the default subvolume, inside its current size, on unshared,
+//! uncompressed, allocated extents. [`Mount::create`] and [`Mount::mkdir`]
+//! add an empty regular file or directory to the default subvolume as one
+//! committed transaction, [`Mount::truncate`] shrinks or extends a file of
+//! the default subvolume, and [`Mount::rename`] moves a file or directory
+//! name within the default subvolume, replacing an existing name only
+//! when asked to. Growing by writing past the end, deleting and writing
+//! an ordinary copy-on-write file are still refused. Each refusal is the
+//! reader's, passed on, so the driver never claims a write the format
+//! layer did not make.
 //!
 //! **A refusal comes when the file is opened, not after the write.**
 //! Windows writes through its cache, so a refusal from the write callback
@@ -260,6 +262,56 @@ impl Mount {
             return Err(fs_btrfs::Error::NotAFile);
         }
         self.fs.truncate(target.inode.ino, size)?;
+        self.device
+            .flush()
+            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Move the name `old` to `new` inside the default subvolume,
+    /// flushing it to the device. A name already at `new` is replaced
+    /// only when `replace` is set. Everything rust-fs-btrfs's rename
+    /// refuses is refused with its error; a name in another subvolume is
+    /// refused as read-only, because that tree's handle cannot write.
+    pub fn rename(
+        &mut self,
+        old: &[u8],
+        new: &[u8],
+        replace: bool,
+    ) -> fs_btrfs::Result<()> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let (old_parent_path, old_name) = Self::parent_name(old)?;
+        let (new_parent_path, new_name) = Self::parent_name(new)?;
+        let old_parent = self.fs.resolve_path_bytes(&old_parent_path)?;
+        let new_parent = self.fs.resolve_path_bytes(&new_parent_path)?;
+        for parent in [&old_parent, &new_parent] {
+            if parent.tree.is_some() {
+                return Err(fs_btrfs::Error::ReadOnly);
+            }
+            if !parent.inode.is_dir() {
+                return Err(fs_btrfs::Error::NotADirectory);
+            }
+        }
+        if !replace {
+            match self.fs.resolve_path_bytes(new) {
+                Ok(_) => {
+                    return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                        "destination {:?} already exists",
+                        String::from_utf8_lossy(&new_name)
+                    )))
+                }
+                Err(fs_btrfs::Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.fs.rename(
+            old_parent.inode.ino,
+            &old_name,
+            new_parent.inode.ino,
+            &new_name,
+        )?;
         self.device
             .flush()
             .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
@@ -647,11 +699,16 @@ mod winfsp_adapter {
     /// Per-open state: the path, and the inode it resolved to with the
     /// subvolume tree that inode belongs to.
     pub struct BtrfsFileContext {
-        path: Vec<u8>,
+        path: Mutex<Vec<u8>>,
         target: Mutex<PathTarget>,
     }
 
     impl BtrfsFileContext {
+        /// The path the handle names, after any rename.
+        fn lock_path(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+            self.path.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
         /// The inode the path resolved to when the handle was opened or
         /// last changed, shared or exclusively.
         fn lock_target(&self) -> std::sync::MutexGuard<'_, PathTarget> {
@@ -751,7 +808,7 @@ mod winfsp_adapter {
             }
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
             Ok(BtrfsFileContext {
-                path,
+                path: Mutex::new(path),
                 target: Mutex::new(target),
             })
         }
@@ -789,7 +846,7 @@ mod winfsp_adapter {
             let target = self.resolve(&path)?;
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
             Ok(BtrfsFileContext {
-                path,
+                path: Mutex::new(path),
                 target: Mutex::new(target),
             })
         }
@@ -844,8 +901,9 @@ mod winfsp_adapter {
             if !target.inode.is_dir() {
                 return Err(STATUS_NOT_A_DIRECTORY.into());
             }
+            let path = context.lock_path().clone();
             let children = self
-                .with_mount(|m| m.children(&context.path))
+                .with_mount(|m| m.children(&path))
                 .map_err(err_to_status)?;
             // WinFsp resumes a listing after the last name it was given,
             // so the entries go out in one stable order: by name.
@@ -895,9 +953,10 @@ mod winfsp_adapter {
         }
 
         // -----------------------------------------------------------------
-        // Writes: an overwrite inside the file, creating entries and
-        // truncating. Overwriting-on-open, renaming and deleting stay at
-        // the trait's default refusal, because the reader cannot make them.
+        // Writes: an overwrite inside the file, creating entries,
+        // truncating and renaming. Overwriting-on-open and deleting stay
+        // at the trait's default refusal, because the reader cannot make
+        // them.
         // -----------------------------------------------------------------
 
         fn write(
@@ -942,6 +1001,24 @@ mod winfsp_adapter {
             Ok(n as u32)
         }
 
+        fn rename(
+            &self,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
+            new_file_name: &U16CStr,
+            replace_if_exists: bool,
+        ) -> FspResult<()> {
+            self.ensure_writable()?;
+            let old_path = context.lock_path().clone();
+            let new_path = winpath_to_unix(new_file_name)?;
+            self.with_mount_mut(|m| m.rename(&old_path, &new_path, replace_if_exists))
+                .map_err(write_err_to_status)?;
+            let target = self.resolve(&new_path)?;
+            *context.lock_path() = new_path;
+            *context.lock_target() = target;
+            Ok(())
+        }
+
         fn set_file_size(
             &self,
             context: &Self::FileContext,
@@ -962,9 +1039,10 @@ mod winfsp_adapter {
                 return Err(STATUS_NOT_SUPPORTED.into());
             }
             if new_size != target.inode.size {
-                self.with_mount_mut(|m| m.truncate(&context.path, new_size))
+                let path = context.lock_path().clone();
+                self.with_mount_mut(|m| m.truncate(&path, new_size))
                     .map_err(write_err_to_status)?;
-                *target = self.resolve(&context.path)?;
+                *target = self.resolve(&path)?;
             }
             populate_file_info(&target.inode, file_info, true);
             Ok(())

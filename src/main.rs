@@ -82,6 +82,16 @@ enum Cmd {
         /// New length of the file in bytes.
         size: u64,
     },
+    /// Move a file or directory name within the default subvolume.
+    Rename {
+        #[command(flatten)]
+        img: ImgArg,
+        from: String,
+        to: String,
+        /// Replace a name already at TO.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Foreground auto-mount watcher (development).
     Watch,
     /// SCM service variant -- started by `sc start BtrfsWatcher`.
@@ -97,9 +107,9 @@ enum Cmd {
         #[arg(long)]
         part: Option<usize>,
         /// Accept writes rust-fs-btrfs makes: in-place overwrites of
-        /// `nodatacow` files, creating empty files and directories, and
-        /// truncating a file. Growing other files, renaming and deleting
-        /// are still refused.
+        /// `nodatacow` files, creating empty files and directories,
+        /// truncating and renaming a file or directory. Growing other
+        /// files and deleting are still refused.
         #[arg(long)]
         rw: bool,
     },
@@ -194,6 +204,15 @@ fn cmd_truncate(img: &ImgArg, path: &str, size: u64) -> Result<()> {
     Ok(())
 }
 
+fn cmd_rename(img: &ImgArg, from: &str, to: &str, replace: bool) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.rename(from.as_bytes(), to.as_bytes(), replace)
+        .map_err(|e| anyhow!("rename {from} to {to}: {e}"))?;
+    println!("renamed {from} to {to}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Info(a) => cmd_info(&a),
@@ -201,6 +220,12 @@ fn main() -> Result<()> {
         Cmd::Cat { img, path } => cmd_cat(&img, &path),
         Cmd::Write { img, path, offset } => cmd_write(&img, &path, offset),
         Cmd::Truncate { img, path, size } => cmd_truncate(&img, &path, size),
+        Cmd::Rename {
+            img,
+            from,
+            to,
+            replace,
+        } => cmd_rename(&img, &from, &to, replace),
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),
