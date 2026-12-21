@@ -83,7 +83,7 @@ fn an_overwrite_lands_in_place_and_nothing_beside_it_moves() {
     let offset = 4090usize;
     let data = vec![0xA5u8; 5000];
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(NOCOW.as_bytes()).expect("resolve");
         let n = m
             .write_in_place(&target, offset as u64, &data)
@@ -106,7 +106,7 @@ fn an_overwrite_lands_in_place_and_nothing_beside_it_moves() {
 fn a_write_that_would_grow_the_file_is_refused_and_writes_nothing() {
     let scratch = Scratch::new("grow");
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(NOCOW.as_bytes()).expect("resolve");
         let r = m.write_in_place(&target, (NOCOW_SIZE - 10) as u64, &[0xEE; 20]);
         assert!(
@@ -238,7 +238,7 @@ fn an_in_place_write_updates_the_timestamps() {
         (inode.atime, inode.mtime, inode.ctime)
     };
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(NOCOW.as_bytes()).expect("resolve");
         m.write_in_place(&target, 4090, b"timestamped in place")
             .expect("write_in_place");
@@ -290,11 +290,88 @@ fn a_copy_on_write_write_updates_the_timestamps() {
     );
 }
 
+/// An explicit timestamp update changes the stored inode's atime and
+/// mtime, moves its ctime to now, and persists across a fresh read-only
+/// mount.
+#[test]
+fn an_explicit_timestamp_update_changes_the_inode() {
+    let scratch = Scratch::new("set-times");
+    let atime = (1_000_000_000i64, 111_000_000u32);
+    let mtime = (1_000_000_123i64, 456_000_000u32);
+    {
+        let mut m = scratch.open_rw();
+        let target = m.resolve(b"/small.txt").expect("resolve");
+        m.set_times(&target, Some(atime), Some(mtime))
+            .expect("set_times on an offered file");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    let inode = m.resolve(b"/small.txt").expect("resolve").inode;
+    assert_eq!(
+        (inode.atime.sec, inode.atime.nsec),
+        atime,
+        "the update did not store atime"
+    );
+    assert_eq!(
+        (inode.mtime.sec, inode.mtime.nsec),
+        mtime,
+        "the update did not store mtime"
+    );
+    assert!(
+        (inode.ctime.sec, inode.ctime.nsec) > mtime,
+        "the update left ctime at {:?}",
+        inode.ctime
+    );
+}
+
+/// A read-only mount, a file in a read-only snapshot, and a symlink that
+/// is not offered for writing all refuse a timestamp update as read-only
+/// and leave the stored inode timestamps alone.
+#[test]
+fn timestamps_are_refused_on_a_read_only_mount_a_read_only_snapshot_and_an_unoffered_file() {
+    let scratch = Scratch::new("set-times-refused");
+    let before = {
+        let m = Mount::open(scratch.path(), None).expect("open read-only");
+        let inode = m.resolve(b"/small.txt").expect("resolve").inode;
+        (inode.atime, inode.mtime, inode.ctime)
+    };
+    {
+        let mut m = Mount::open(scratch.path(), None).expect("open read-only");
+        let target = m.resolve(b"/small.txt").expect("resolve");
+        assert_eq!(
+            m.set_times(&target, None, Some((1, 0))),
+            Err(Error::ReadOnly),
+            "a read-only mount accepted a timestamp update"
+        );
+    }
+    {
+        let mut m = scratch.open_rw();
+        let snap = m.resolve(b"/snap/inside.txt").expect("resolve");
+        assert_eq!(
+            m.set_times(&snap, None, Some((1, 0))),
+            Err(Error::ReadOnly),
+            "a read-only snapshot accepted a timestamp update"
+        );
+        let link = m.resolve(b"/link-to-small").expect("resolve");
+        assert_eq!(
+            m.set_times(&link, None, Some((1, 0))),
+            Err(Error::ReadOnly),
+            "an unoffered symlink accepted a timestamp update"
+        );
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    let inode = m.resolve(b"/small.txt").expect("resolve").inode;
+    assert_eq!(
+        (inode.atime, inode.mtime, inode.ctime),
+        before,
+        "a refused timestamp update changed the file"
+    );
+}
+
 /// A mount opened without `--rw` offers nothing and writes nothing, the
 /// nodatacow file included.
 #[test]
 fn a_read_only_mount_offers_nothing_and_refuses_every_write() {
-    let m = common::mount();
+    let mut m = common::mount();
     assert!(!m.is_writable());
     let target = m.resolve(NOCOW.as_bytes()).expect("resolve");
     assert!(!m.offers_write(true, &target.inode));

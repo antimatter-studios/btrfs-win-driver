@@ -55,10 +55,15 @@ and tested against real filesystems. First release pending.
   mount or with `btrfs rename` (replacing an existing name with
   `--replace`), and a file or empty directory in the default subvolume
   can be deleted through the mount or with `btrfs delete`, releasing
-  the file's data extents as `btrfs check` confirms. A file in a
-  read-only subvolume or snapshot carries the read-only attribute, and
-  opening it for writing is refused at the open, not later by Windows'
-  lazy writer.
+  the file's data extents as `btrfs check` confirms. A write moves the
+  file's modification and change times to the write, and an explicit
+  timestamp update from Windows (`set_basic_info`) or `Mount::set_times`
+  stores an offered file's access and modification times in the inode
+  and moves its change time to now. A file in a read-only subvolume or
+  snapshot carries the read-only attribute, and opening it for writing
+  is refused at the open, not later by Windows' lazy writer; a
+  timestamp update there, or on a read-only mount, is refused as
+  read-only.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` declare a
   probe window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
   mounts on a free drive letter (read-only by default) and releases it when
@@ -68,8 +73,8 @@ Not yet:
 
 - **Creating, truncating, renaming and deleting outside the default
   subvolume.** Writing an existing file in a writable non-default
-  subvolume works, but other changes there are refused as read-only.
-  Timestamps are not updated by a write.
+  subvolume works, but other changes there are refused as read-only and
+  an explicit timestamp update there is refused as unsupported.
 - **Multi-device pools** (RAID across several disks) open only through the
   reader's API, not the CLI or the mount.
 - **Synology and other md/LVM disks** need the md/LVM layer first.
