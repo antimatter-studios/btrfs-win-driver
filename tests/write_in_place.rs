@@ -222,3 +222,31 @@ fn a_rw_mount_creates_an_empty_file_and_directory() {
         "created-dir is not empty"
     );
 }
+
+/// Truncating a file down or extending it up on a `--rw` mount changes
+/// its length and zero-fills the extension, visible after a fresh
+/// read-only mount.
+#[test]
+fn a_rw_mount_truncates_down_and_extends_up() {
+    let scratch = Scratch::new("truncate");
+    {
+        let mut m = scratch.open_rw();
+        m.truncate(b"/nocow/data.bin", 4096).expect("truncate down");
+    }
+    assert_eq!(
+        scratch.reread(NOCOW),
+        pattern(4096),
+        "truncating down did not cut the file to 4096 bytes"
+    );
+    {
+        let mut m = scratch.open_rw();
+        m.truncate(b"/nocow/data.bin", 8192).expect("truncate up");
+    }
+    let got = scratch.reread(NOCOW);
+    let mut want = pattern(4096);
+    want.extend_from_slice(&vec![0u8; 4096]);
+    assert_eq!(
+        got, want,
+        "extending up did not zero-fill the file to 8192 bytes"
+    );
+}

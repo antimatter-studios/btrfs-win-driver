@@ -88,6 +88,13 @@ host = "vm"
 command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/vm/win-overwrite-via-mount.ps1' -HarnessRoot '{vm.harness_root}' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}' -Offset '{step.offset}' -Content '{step.content}' -Expect '{step.expect}'"
 expect_exit = 0
 
+# This repository's op: it opens an existing file without truncating it
+# and sets its length, the one truncate the driver makes.
+[ops.win-truncate-via-mount]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/vm/win-truncate-via-mount.ps1' -HarnessRoot '{vm.harness_root}' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}' -Size '{step.size}'"
+expect_exit = 0
+
 [mount]
 command    = "{binary} mount {image} --drive {drive} {extra}"
 ready_line = "btrfs mounted at"

@@ -11,10 +11,13 @@
 #   1. overwrites 46 bytes of /nocow/data.bin across a page boundary;
 #   2. is refused for /pattern.bin, an ordinary copy-on-write file;
 #   3. is refused for a write running past the end of /nocow/data.bin;
+#   4. truncates /nocow/data.bin down to 8192 bytes and extends it to
+#      16384;
 #
 # and then `btrfs check` must find nothing wrong with the image, and the
 # Linux kernel must mount it and read /nocow/data.bin as the fixture's
-# pattern with exactly those 46 bytes replaced, and /pattern.bin unchanged.
+# first 8192 bytes with exactly those 46 bytes replaced followed by 8192
+# zeros, and /pattern.bin unchanged.
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -70,6 +73,18 @@ else
   ok "the driver refused a write past the end: $(tail -1 "$work/err")"
 fi
 
+if "$bin" truncate "$copy" /nocow/data.bin 8192 >/dev/null 2>"$work/err"; then
+  ok "the driver truncated /nocow/data.bin down to 8192 bytes"
+else
+  fail "the driver did not truncate /nocow/data.bin down: $(cat "$work/err")"
+fi
+
+if "$bin" truncate "$copy" /nocow/data.bin 16384 >/dev/null 2>"$work/err"; then
+  ok "the driver extended /nocow/data.bin to 16384 bytes"
+else
+  fail "the driver did not extend /nocow/data.bin: $(cat "$work/err")"
+fi
+
 # --- the judges ------------------------------------------------------------
 
 if btrfs check --readonly "$copy" >"$work/check.log" 2>&1; then
@@ -88,8 +103,9 @@ mnt, offset, payload = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
 def pattern(size):
     return b"".join(i.to_bytes(8, "little") for i in range(size // 8))
 
-want = bytearray(pattern(1024 * 1024))
+want = bytearray(pattern(8192))
 want[offset:offset + len(payload)] = payload
+want.extend(bytes(8192))
 bad = []
 with open(f"{mnt}/nocow/data.bin", "rb") as f:
     got = f.read()
