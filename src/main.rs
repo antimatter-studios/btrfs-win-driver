@@ -70,6 +70,18 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         offset: u64,
     },
+    /// Set the length of an existing regular file.
+    ///
+    /// Only what rust-fs-btrfs can truncate: a file of the default
+    /// subvolume. Shrinking releases what lies past the new end, and
+    /// growing records a hole; anything else is refused with the reason.
+    Truncate {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
+        /// New length of the file in bytes.
+        size: u64,
+    },
     /// Foreground auto-mount watcher (development).
     Watch,
     /// SCM service variant -- started by `sc start BtrfsWatcher`.
@@ -84,9 +96,10 @@ enum Cmd {
         drive: String,
         #[arg(long)]
         part: Option<usize>,
-        /// Accept in-place overwrites of `nodatacow` files, the only
-        /// writes rust-fs-btrfs makes. Creating, growing, truncating,
-        /// renaming and deleting are still refused.
+        /// Accept writes rust-fs-btrfs makes: in-place overwrites of
+        /// `nodatacow` files, creating empty files and directories, and
+        /// truncating a file. Growing other files, renaming and deleting
+        /// are still refused.
         #[arg(long)]
         rw: bool,
     },
@@ -172,12 +185,22 @@ fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
     Ok(())
 }
 
+fn cmd_truncate(img: &ImgArg, path: &str, size: u64) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.truncate(path.as_bytes(), size)
+        .map_err(|e| anyhow!("truncate {path} to {size}: {e}"))?;
+    println!("truncated {path} to {size} bytes");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Info(a) => cmd_info(&a),
         Cmd::Ls { img, path } => cmd_ls(&img, &path),
         Cmd::Cat { img, path } => cmd_cat(&img, &path),
         Cmd::Write { img, path, offset } => cmd_write(&img, &path, offset),
+        Cmd::Truncate { img, path, size } => cmd_truncate(&img, &path, size),
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),

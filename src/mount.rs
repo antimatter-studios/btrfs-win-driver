@@ -12,17 +12,18 @@
 //! flag is set, so the cache manager refuses writes before any callback
 //! sees them.
 //!
-//! **Writes with `--rw`: in-place overwrites, and creating empty files
-//! and directories.** [`Mount::open_rw`] opens the volume with
-//! `Filesystem::mount_rw`. An overwrite is accepted exactly where
+//! **Writes with `--rw`: in-place overwrites, creating empty files and
+//! directories, and truncating.** [`Mount::open_rw`] opens the volume
+//! with `Filesystem::mount_rw`. An overwrite is accepted exactly where
 //! rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file of the
 //! default subvolume, inside its current size, on unshared, uncompressed,
 //! allocated extents. [`Mount::create`] and [`Mount::mkdir`] add an
 //! empty regular file or directory to the default subvolume as one
-//! committed transaction. Growing, truncating, renaming, deleting and
-//! writing an ordinary copy-on-write file are still refused. Each
-//! refusal is the reader's, passed on, so the driver never claims a
-//! write the format layer did not make.
+//! committed transaction, and [`Mount::truncate`] shrinks or extends a
+//! file of the default subvolume. Growing by writing past the end,
+//! renaming, deleting and writing an ordinary copy-on-write file are
+//! still refused. Each refusal is the reader's, passed on, so the driver
+//! never claims a write the format layer did not make.
 //!
 //! **A refusal comes when the file is opened, not after the write.**
 //! Windows writes through its cache, so a refusal from the write callback
@@ -241,6 +242,28 @@ impl Mount {
             .flush()
             .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
         Ok(n)
+    }
+
+    /// Set the length of the regular file at `path` to `size`, flushing
+    /// it to the device. Everything rust-fs-btrfs's truncate refuses is
+    /// refused with its error; a file inside another subvolume is refused
+    /// as read-only, because that tree's handle cannot write.
+    pub fn truncate(&mut self, path: &[u8], size: u64) -> fs_btrfs::Result<()> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let target = self.fs.resolve_path_bytes(path)?;
+        if target.tree.is_some() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if !target.inode.is_regular_file() {
+            return Err(fs_btrfs::Error::NotAFile);
+        }
+        self.fs.truncate(target.inode.ino, size)?;
+        self.device
+            .flush()
+            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        Ok(())
     }
 
     /// Whether `inode` is offered for writing on this mount: the mount is
@@ -625,7 +648,15 @@ mod winfsp_adapter {
     /// subvolume tree that inode belongs to.
     pub struct BtrfsFileContext {
         path: Vec<u8>,
-        target: PathTarget,
+        target: Mutex<PathTarget>,
+    }
+
+    impl BtrfsFileContext {
+        /// The inode the path resolved to when the handle was opened or
+        /// last changed, shared or exclusively.
+        fn lock_target(&self) -> std::sync::MutexGuard<'_, PathTarget> {
+            self.target.lock().unwrap_or_else(|e| e.into_inner())
+        }
     }
 
     pub struct BtrfsContext {
@@ -719,7 +750,10 @@ mod winfsp_adapter {
                 }
             }
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
-            Ok(BtrfsFileContext { path, target })
+            Ok(BtrfsFileContext {
+                path,
+                target: Mutex::new(target),
+            })
         }
 
         /// Create an empty file or directory on a `--rw` mount. The
@@ -754,7 +788,10 @@ mod winfsp_adapter {
             .map_err(write_err_to_status)?;
             let target = self.resolve(&path)?;
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
-            Ok(BtrfsFileContext { path, target })
+            Ok(BtrfsFileContext {
+                path,
+                target: Mutex::new(target),
+            })
         }
 
         fn close(&self, _context: Self::FileContext) {}
@@ -764,11 +801,8 @@ mod winfsp_adapter {
             context: &Self::FileContext,
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
-            populate_file_info(
-                &context.target.inode,
-                file_info,
-                self.offered(&context.target),
-            );
+            let target = context.lock_target();
+            populate_file_info(&target.inode, file_info, self.offered(&target));
             Ok(())
         }
 
@@ -778,7 +812,8 @@ mod winfsp_adapter {
             buffer: &mut [u8],
             offset: u64,
         ) -> FspResult<u32> {
-            let inode = &context.target.inode;
+            let target = context.lock_target();
+            let inode = &target.inode;
             if inode.is_dir() {
                 return Err(STATUS_FILE_IS_A_DIRECTORY.into());
             }
@@ -793,7 +828,7 @@ mod winfsp_adapter {
             // size once rather than once per callback. Holes read as zeros.
             let take = (buffer.len() as u64).min(inode.size - offset) as usize;
             let n = self
-                .with_mount(|m| m.read_at(&context.target, offset, &mut buffer[..take]))
+                .with_mount(|m| m.read_at(&target, offset, &mut buffer[..take]))
                 .map_err(err_to_status)?;
             Ok(n as u32)
         }
@@ -805,7 +840,8 @@ mod winfsp_adapter {
             marker: DirMarker,
             buffer: &mut [u8],
         ) -> FspResult<u32> {
-            if !context.target.inode.is_dir() {
+            let target = context.lock_target();
+            if !target.inode.is_dir() {
                 return Err(STATUS_NOT_A_DIRECTORY.into());
             }
             let children = self
@@ -815,7 +851,7 @@ mod winfsp_adapter {
             // so the entries go out in one stable order: by name.
             // An entry is in the default subvolume's tree when this
             // directory is and the entry does not cross into another.
-            let dir_in_default_tree = context.target.tree.is_none();
+            let dir_in_default_tree = target.tree.is_none();
             let mut named: Vec<(String, Inode, bool)> = children
                 .into_iter()
                 .filter_map(|c| {
@@ -859,9 +895,9 @@ mod winfsp_adapter {
         }
 
         // -----------------------------------------------------------------
-        // Writes: an overwrite inside the file, nothing else. Creating,
-        // overwriting-on-open, renaming and deleting stay at the trait's
-        // default refusal, because the reader cannot make them.
+        // Writes: an overwrite inside the file, creating entries and
+        // truncating. Overwriting-on-open, renaming and deleting stay at
+        // the trait's default refusal, because the reader cannot make them.
         // -----------------------------------------------------------------
 
         fn write(
@@ -874,11 +910,12 @@ mod winfsp_adapter {
             file_info: &mut FileInfo,
         ) -> FspResult<u32> {
             self.ensure_writable()?;
-            let inode = &context.target.inode;
+            let target = context.lock_target();
+            let inode = &target.inode;
             if inode.is_dir() {
                 return Err(STATUS_FILE_IS_A_DIRECTORY.into());
             }
-            self.ensure_offered(&context.target)?;
+            self.ensure_offered(&target)?;
             // Appending grows the file, which the reader cannot do.
             if write_to_eof {
                 return Err(STATUS_NOT_SUPPORTED.into());
@@ -898,7 +935,7 @@ mod winfsp_adapter {
             }
             let n = self
                 .with_mount_mut(|m| {
-                    m.write_in_place(&context.target, offset, &buffer[..len as usize])
+                    m.write_in_place(&target, offset, &buffer[..len as usize])
                 })
                 .map_err(write_err_to_status)?;
             populate_file_info(inode, file_info, true);
@@ -912,20 +949,24 @@ mod winfsp_adapter {
             set_allocation_size: bool,
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
-            self.ensure_offered(&context.target)?;
-            let inode = &context.target.inode;
-            // The cache manager sets the size it already has, and asks for
-            // allocation at least that large; both change nothing on disk.
-            // Any real change of length is a truncate or an extend.
-            let unchanged = if set_allocation_size {
-                new_size >= inode.size
-            } else {
-                new_size == inode.size
-            };
-            if !unchanged {
+            let mut target = context.lock_target();
+            self.ensure_offered(&target)?;
+            // The cache manager asks for allocation at least the current
+            // length; that changes nothing on disk. Setting the file size
+            // to a new length is a truncate or an extend.
+            if set_allocation_size && new_size >= target.inode.size {
+                populate_file_info(&target.inode, file_info, true);
+                return Ok(());
+            }
+            if set_allocation_size {
                 return Err(STATUS_NOT_SUPPORTED.into());
             }
-            populate_file_info(inode, file_info, true);
+            if new_size != target.inode.size {
+                self.with_mount_mut(|m| m.truncate(&context.path, new_size))
+                    .map_err(write_err_to_status)?;
+                *target = self.resolve(&context.path)?;
+            }
+            populate_file_info(&target.inode, file_info, true);
             Ok(())
         }
 
@@ -936,11 +977,8 @@ mod winfsp_adapter {
         ) -> FspResult<()> {
             // Every write is flushed to the device before it returns.
             if let Some(context) = context {
-                populate_file_info(
-                    &context.target.inode,
-                    file_info,
-                    self.offered(&context.target),
-                );
+                let target = context.lock_target();
+                populate_file_info(&target.inode, file_info, self.offered(&target));
             }
             Ok(())
         }
@@ -960,8 +998,9 @@ mod winfsp_adapter {
             // for writing, because Windows sets the write time after every
             // write and a refusal there fails the write that already
             // succeeded. Every other file is read-only, and says so.
-            self.ensure_offered(&context.target)?;
-            populate_file_info(&context.target.inode, file_info, true);
+            let target = context.lock_target();
+            self.ensure_offered(&target)?;
+            populate_file_info(&target.inode, file_info, true);
             Ok(())
         }
 
