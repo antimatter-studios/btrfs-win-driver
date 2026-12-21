@@ -61,7 +61,9 @@ enum Cmd {
     ///
     /// A `nodatacow` file is overwritten in place where it has blocks;
     /// any other write, or one growing the file, allocates copy-on-write.
-    /// A file in another subvolume is refused as read-only.
+    /// A file in a writable non-default subvolume is written through
+    /// that subvolume, copying shared snapshot extents on write; a file
+    /// in a read-only subvolume or snapshot is refused as read-only.
     Write {
         #[command(flatten)]
         img: ImgArg,
@@ -120,9 +122,11 @@ enum Cmd {
         part: Option<usize>,
         /// Accept writes rust-fs-btrfs makes: overwrites and writes
         /// that grow a file (copy-on-write for an ordinary file and in
-        /// place for `nodatacow` blocks), creating files and
-        /// directories, truncating, renaming and deleting. A file in
-        /// another subvolume is still refused as read-only.
+        /// place for `nodatacow` blocks) in the default subvolume or a
+        /// writable non-default subvolume, creating files and
+        /// directories, truncating, renaming and deleting in the default
+        /// subvolume. A file in a read-only subvolume or snapshot is
+        /// still refused as read-only.
         #[arg(long)]
         rw: bool,
     },

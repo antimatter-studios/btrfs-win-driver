@@ -17,17 +17,21 @@
 //! volume with `Filesystem::mount_rw`. [`Mount::write_in_place`]
 //! overwrites a `nodatacow` file of the default subvolume inside its
 //! current size where rust-fs-btrfs accepts one, and [`Mount::write`]
-//! writes any regular file of the default subvolume, copy-on-write for
-//! an ordinary file and allocating for a `nodatacow` write that meets a
-//! hole or the end, growing the file to where the write stops.
-//! [`Mount::create`] and [`Mount::mkdir`] add an empty regular file or
-//! directory to the default subvolume as one committed transaction,
-//! [`Mount::truncate`] shrinks or extends a file of the default
-//! subvolume, [`Mount::rename`] moves a file or directory name within
-//! the default subvolume, replacing an existing name only when asked to,
-//! and [`Mount::delete`] removes a file or an empty directory from it,
-//! releasing the file's data extents in the same transaction. A file in
-//! another subvolume is still refused as read-only. Each refusal is the
+//! writes any regular file of the default subvolume or of a writable
+//! non-default subvolume, copy-on-write for an ordinary file and
+//! allocating for a `nodatacow` write that meets a hole or the end,
+//! growing the file to where the write stops. A file a snapshot shares
+//! is copied on write, so the snapshot keeps the bytes it was taken
+//! with. [`Mount::create`] and [`Mount::mkdir`] add an empty regular
+//! file or directory to the default subvolume as one committed
+//! transaction, [`Mount::truncate`] shrinks or extends a file of the
+//! default subvolume, [`Mount::rename`] moves a file or directory name
+//! within the default subvolume, replacing an existing name only when
+//! asked to, and [`Mount::delete`] removes a file or an empty directory
+//! from it, releasing the file's data extents in the same transaction.
+//! A file in a read-only subvolume or snapshot is still refused as
+//! read-only, and creating, truncating, renaming and deleting in
+//! another subvolume are refused as read-only. Each refusal is the
 //! reader's, passed on, so the driver never claims a write the format
 //! layer did not make.
 //!
@@ -44,8 +48,10 @@
 //! subvolume's tree rather than an inode. Paths resolve through
 //! `Filesystem::resolve_path_bytes`, which follows the kernel's rule for
 //! crossing into one, so a subvolume or snapshot appears as the directory
-//! it is under Linux and its contents are readable through it. A handle
-//! into another subvolume is read-only, so files there are never written.
+//! it is under Linux and its contents are readable through it. Files in
+//! a writable non-default subvolume are written through that
+//! subvolume's own handle, so a snapshot's bytes are kept; a read-only
+//! subvolume's files are refused as read-only.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -250,14 +256,16 @@ impl Mount {
         Ok(n)
     }
 
-    /// Write `data` at `offset` in the regular file `target` of the
-    /// default subvolume, and flush it to the device. A `nodatacow` file
-    /// whose range has blocks is overwritten in place; any other write,
-    /// including one that grows the file past its end or fills a hole,
-    /// allocates copy-on-write in one committed transaction. Everything
-    /// rust-fs-btrfs's write refuses is refused with its error; a file
-    /// inside another subvolume is refused as read-only, because that
-    /// tree's handle cannot write.
+    /// Write `data` at `offset` in the regular file `target`, and flush
+    /// it to the device. A `nodatacow` file whose range has blocks is
+    /// overwritten in place; any other write, including one that grows
+    /// the file past its end or fills a hole, allocates copy-on-write in
+    /// one committed transaction. A file in a writable non-default
+    /// subvolume is written through that subvolume's own handle, so a
+    /// shared extent is copied and the snapshot keeps its bytes; a file in
+    /// a read-only subvolume, or a snapshot taken read-only, is refused
+    /// as read-only. Everything rust-fs-btrfs's write refuses is refused
+    /// with its error.
     pub fn write(
         &mut self,
         target: &PathTarget,
@@ -267,14 +275,68 @@ impl Mount {
         if !self.is_writable() {
             return Err(fs_btrfs::Error::ReadOnly);
         }
-        if target.tree.is_some() {
-            return Err(fs_btrfs::Error::ReadOnly);
-        }
-        let n = self.fs.write(target.inode.ino, offset, data)?;
+        let id = self.subvolume_id(target)?;
+        let n = self.in_tree(id, |fs| fs.write(target.inode.ino, offset, data))?;
         self.device
             .flush()
             .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
         Ok(n)
+    }
+
+    /// The non-default subvolume `target` belongs to, or `None` when it
+    /// is in the default subvolume this mount reads.
+    fn subvolume_id(&self, target: &PathTarget) -> fs_btrfs::Result<Option<u64>> {
+        if target.tree.is_none() {
+            return Ok(None);
+        }
+        // The rerooted handle's own top is the subvolume it was resolved
+        // from, and `subvolume_at` names the subvolume whose root that is.
+        Ok(Some(target.fs(&self.fs).subvolume_at(b"/")?))
+    }
+
+    /// Whether the subvolume `target` belongs to is writable: the mount
+    /// is writable, and the subvolume is neither read-only nor a snapshot
+    /// taken read-only. A directory the snapshot shows where a nested
+    /// subvolume was has no ROOT_ITEM of its own and is not writable.
+    pub fn tree_writable(&self, target: &PathTarget) -> fs_btrfs::Result<bool> {
+        if !self.is_writable() {
+            return Ok(false);
+        }
+        let id = match self.subvolume_id(target) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(true),
+            Err(fs_btrfs::Error::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Ok(self
+            .fs
+            .subvolumes()?
+            .iter()
+            .any(|s| s.id == id && !s.read_only))
+    }
+
+    /// Run `f` on the writable handle for the tree `id` names: the
+    /// default subvolume uses this mount's own handle, and any other
+    /// subvolume opens a handle on it and reloads the default handle
+    /// afterwards, because the commit moved the volume's generation.
+    fn in_tree<R>(
+        &mut self,
+        id: Option<u64>,
+        f: impl FnOnce(&mut Filesystem) -> fs_btrfs::Result<R>,
+    ) -> fs_btrfs::Result<R> {
+        match id {
+            None => f(&mut self.fs),
+            Some(id) => {
+                let mut sub = self.fs.open_subvolume(id)?;
+                let out = f(&mut sub);
+                // Reload even after a refused write: a refused handle
+                // changes nothing, and a handle left on a stale root
+                // would refuse the next read or write.
+                let device = self.device.clone();
+                self.fs = Filesystem::mount_rw(device as Arc<dyn BlockDevice>)?;
+                out
+            }
+        }
     }
 
     /// Set the length of the regular file at `path` to `size`, flushing
@@ -396,23 +458,23 @@ impl Mount {
         Ok(())
     }
 
-    /// Whether `inode` is offered for writing on this mount: the mount is
-    /// writable and the inode belongs to the default subvolume's tree
-    /// (`in_default_tree`), and either it is a directory (so new entries
-    /// can be created inside it) or it is a regular file that is not
-    /// verity-protected. Read from the inode alone, so it can mark every
-    /// entry of a listing.
-    pub fn offers_write(&self, in_default_tree: bool, inode: &Inode) -> bool {
+    /// Whether `inode` of a tree that is writable (`tree_writable`) is
+    /// offered for writing on this mount: the mount is writable and the
+    /// inode is not verity-protected, and either it is a directory (so
+    /// new entries can be created inside it) or it is a regular file.
+    /// Read from the inode alone, so it can mark every entry of a listing.
+    pub fn offers_write(&self, tree_writable: bool, inode: &Inode) -> bool {
         let writable_file =
             inode.is_regular_file() && inode.flags & fs_btrfs::verity::INODE_RO_VERITY == 0;
-        self.is_writable() && in_default_tree && (inode.is_dir() || writable_file)
+        self.is_writable() && tree_writable && (inode.is_dir() || writable_file)
     }
 
-    /// Whether `target` can be written: [`Mount::offers_write`], since
-    /// copy-on-write writes handle any regular file of the default
-    /// subvolume and refuse a file in another subvolume.
+    /// Whether `target` can be written: [`Mount::offers_write`] for the
+    /// tree it belongs to. A file in a writable non-default subvolume is
+    /// writable, and a file in a read-only subvolume or snapshot is not.
     pub fn can_write(&self, target: &PathTarget) -> fs_btrfs::Result<bool> {
-        Ok(self.offers_write(target.tree.is_none(), &target.inode))
+        let tree_writable = self.tree_writable(target)?;
+        Ok(self.offers_write(tree_writable, &target.inode))
     }
 
     /// Split a `path` into the directory path and the last component.
@@ -826,7 +888,7 @@ mod winfsp_adapter {
 
         /// Whether the file `target` is offered for writing.
         fn offered(&self, target: &PathTarget) -> bool {
-            self.with_mount(|m| m.offers_write(target.tree.is_none(), &target.inode))
+            self.with_mount(|m| m.can_write(target).unwrap_or(false))
         }
 
         /// Refuses a file that is not offered for writing.
@@ -992,16 +1054,31 @@ mod winfsp_adapter {
                 .map_err(err_to_status)?;
             // WinFsp resumes a listing after the last name it was given,
             // so the entries go out in one stable order: by name.
-            // An entry is in the default subvolume's tree when this
-            // directory is and the entry does not cross into another.
-            let dir_in_default_tree = target.tree.is_none();
+            // An entry in the same tree as this directory is writable
+            // when the directory's tree is; one that crosses into a
+            // subvolume is writable when that subvolume is.
+            let dir_writable = self
+                .with_mount(|m| m.can_write(&target))
+                .map_err(err_to_status)?;
             let mut named: Vec<(String, Inode, bool)> = children
                 .into_iter()
                 .filter_map(|c| {
-                    let in_default_tree = dir_in_default_tree && !c.subvolume;
+                    let writable = if !dir_writable {
+                        false
+                    } else if !c.subvolume {
+                        true
+                    } else {
+                        let child_path = super::join(&path, &c.name);
+                        self.with_mount(|m| {
+                            m.resolve(&child_path)
+                                .ok()
+                                .map(|t| m.can_write(&t).unwrap_or(false))
+                                .unwrap_or(false)
+                        })
+                    };
                     String::from_utf8(c.name)
                         .ok()
-                        .map(|n| (n, c.inode, in_default_tree))
+                        .map(|n| (n, c.inode, writable))
                 })
                 .collect();
             named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1009,14 +1086,14 @@ mod winfsp_adapter {
             let resume_after = marker.inner_as_cstr().map(|m| m.to_string_lossy());
             let mut cursor: u32 = 0;
             let mut dir_info: DirInfo<255> = DirInfo::new();
-            for (name, inode, in_default_tree) in &named {
+            for (name, inode, tree_writable) in &named {
                 if let Some(after) = resume_after.as_deref() {
                     if name.as_str() <= after {
                         continue;
                     }
                 }
                 dir_info.reset();
-                let writable = self.with_mount(|m| m.offers_write(*in_default_tree, inode));
+                let writable = self.with_mount(|m| m.offers_write(*tree_writable, inode));
                 populate_file_info(inode, dir_info.file_info_mut(), writable);
                 if dir_info.set_name(name.as_str()).is_err() {
                     continue;
