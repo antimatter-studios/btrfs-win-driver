@@ -54,6 +54,10 @@ and tested against real filesystems. First release pending.
   read-only subvolume or snapshot carries the read-only attribute, and
   opening it for writing is refused at the open, not later by Windows'
   lazy writer.
+- **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` declare a
+  probe window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
+  mounts on a free drive letter (read-only by default) and releases it when
+  removed.
 
 Not yet:
 
@@ -61,9 +65,6 @@ Not yet:
   subvolume.** Writing an existing file in a writable non-default
   subvolume works, but other changes there are refused as read-only.
   Timestamps are not updated by a write.
-- **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` come from the
-  skeleton, which recognises a filesystem by its first 4 KiB. Btrfs's magic is
-  64 KiB in, so a plugged-in Btrfs disk is not recognised; mount it by hand.
 - **Symlinks** are listed as reparse points but not followed.
 - **Multi-device pools** (RAID across several disks) open only through the
   reader's API, not the CLI or the mount.

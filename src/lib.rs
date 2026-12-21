@@ -17,6 +17,10 @@ impl FsBackend for BtrfsBackend {
     const SERVICE_NAME: &'static str = "BtrfsWatcher";
     const LAUNCHER_SERVICE_CLASS: &'static str = "btrfs-mount";
     const FILE_EXTENSION: &'static str = "img";
+    /// The primary superblock is 64 KiB into the partition and the magic
+    /// is 0x40 into it, so the skeleton's probe must read at least that
+    /// far to see it.
+    const PROBE_BYTES: usize = probe::PROBE_BYTES;
 
     fn detect(bytes: &[u8]) -> bool {
         probe::is_btrfs(bytes)

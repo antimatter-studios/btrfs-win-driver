@@ -13,14 +13,13 @@
 //!
 //! # What this means for auto-mount
 //!
-//! `winfsp-fs-skeleton` probes each partition by reading its first
-//! **4 KiB** and handing that buffer to [`is_btrfs`]. A Btrfs magic is
-//! never inside the first 4 KiB, so through the skeleton as it stands the
-//! watcher and the service cannot recognise a Btrfs partition: they
-//! report nothing rather than something wrong. Mounting by hand
-//! (`btrfs mount IMAGE --drive X:`) is unaffected. The test
-//! [`tests::a_four_kib_probe_window_cannot_see_the_magic`] records the
-//! limit so it cannot be forgotten.
+//! `winfsp-fs-skeleton` probes each partition for the window the
+//! backend declares in `FsBackend::PROBE_BYTES`, rounded up to whole
+//! 4 KiB sectors, and hands that buffer to [`is_btrfs`]. [`crate::BtrfsBackend`]
+//! declares [`PROBE_BYTES`], so the watcher and the service read far
+//! enough to see the magic 64 KiB into a partition and auto-mount it.
+//! The test [`tests::the_probe_window_reaches_the_magic_and_detects_btrfs`]
+//! pins that the skeleton's window reaches the magic.
 
 use fs_btrfs::superblock::{offsets, BTRFS_MAGIC, SUPER_INFO_OFFSET};
 
