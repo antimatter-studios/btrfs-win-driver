@@ -32,17 +32,19 @@ and tested against real filesystems. First release pending.
   Btrfs uses is verified by the reader.
 - The ranged-read path serves exactly the window Windows asks for, so a
   sequential read of a large file costs its size once.
-- **`--rw` overwrites `nodatacow` files in place**, and nothing else. A file
-  the kernel marked `nodatacow` (`chattr +C`, as VM images and database files
-  often are) in the default subvolume can have bytes inside its current
-  size overwritten, through the mount or with `btrfs write`. Every other file
-  carries the read-only attribute, and opening it for writing is refused at
-  the open, not later by Windows' lazy writer.
+- **`--rw` overwrites `nodatacow` files in place and creates empty files
+  and directories**, and nothing else. A file the kernel marked `nodatacow`
+  (`chattr +C`, as VM images and database files often are) in the default
+  subvolume can have bytes inside its current size overwritten, through the
+  mount or with `btrfs write`. An empty file or directory can be created in
+  the default subvolume through the mount. Every other file carries the
+  read-only attribute, and opening it for writing is refused at the open,
+  not later by Windows' lazy writer.
 
 Not yet:
 
-- **Any other write.** Creating, growing, truncating, renaming and deleting,
-  and writing an ordinary copy-on-write file, a file in another subvolume or
+- **Any other write.** Growing, truncating, renaming and deleting, and
+  writing an ordinary copy-on-write file, a file in another subvolume or
   one a snapshot shares, are all refused. Timestamps are not updated by an
   in-place write.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` come from the
