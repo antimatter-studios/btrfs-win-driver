@@ -33,7 +33,7 @@
         {
           "op": "verify-ls",
           "path": "/",
-          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'na\u00efve-caf\u00e9.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow'"
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow'"
         },
         {
           "op": "verify-ls",
@@ -243,7 +243,7 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,na\u00efve-caf\u00e9.txt,compressed,subvol,snap,nocow",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow",
           "expect_count": "14",
           "drive": "Z"
         }
@@ -500,6 +500,44 @@
           "expect_content": "__none__",
           "expect_size": "1048576",
           "expect_sha256": "82d2c958df6a38a76154b28789469c4a29920c47d8f839d5bb74315116324f33",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-rename-file": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, small.txt is renamed to renamed.txt through the mount; mounted again read-only, the new name holds the same bytes and the old name is gone.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-rename-via-mount",
+          "from": "/small.txt",
+          "to": "/renamed.txt",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
+          "expect_count": "14",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/renamed.txt",
+          "expect_content": "__none__",
+          "expect_size": "11",
+          "expect_sha256": "1b631232c4e7ee78cbbe11b8cdafc4e230e32fed112dc4e4bb56502ec9526031",
           "drive": "Z"
         }
       ]

@@ -250,3 +250,77 @@ fn a_rw_mount_truncates_down_and_extends_up() {
         "extending up did not zero-fill the file to 8192 bytes"
     );
 }
+
+/// Renaming a file and a directory on a `--rw` mount moves the names in
+/// the image: after a fresh read-only mount the old names are gone and
+/// the new ones name the same contents.
+#[test]
+fn a_rw_mount_renames_a_file_and_a_directory() {
+    let scratch = Scratch::new("rename");
+    {
+        let mut m = scratch.open_rw();
+        m.rename(b"/small.txt", b"/renamed.txt", false)
+            .expect("rename file");
+        m.rename(b"/dir", b"/moved-dir", false)
+            .expect("rename directory");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/renamed.txt").expect("read renamed.txt"),
+        b"hello btrfs"
+    );
+    assert!(
+        matches!(m.resolve(b"/small.txt"), Err(Error::NotFound)),
+        "the old file name is still present"
+    );
+    assert!(
+        matches!(m.resolve(b"/dir"), Err(Error::NotFound)),
+        "the old directory name is still present"
+    );
+    assert_eq!(
+        m.read_path("/moved-dir/nested/deep/leaf.txt")
+            .expect("read moved-dir/nested/deep/leaf.txt"),
+        b"level three"
+    );
+}
+
+/// Renaming onto an existing file with replace succeeds and the old name
+/// is gone; without replace it is refused and both names stay as they
+/// were.
+#[test]
+fn a_rw_mount_renames_over_an_existing_file_only_when_replacing() {
+    let scratch = Scratch::new("replace");
+    {
+        let mut m = scratch.open_rw();
+        let r = m.rename(b"/small.txt", b"/empty.txt", false);
+        assert!(
+            matches!(r, Err(Error::UnsupportedFeature(_))),
+            "renaming over an existing file without replace gave {r:?}"
+        );
+    }
+    {
+        let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+        assert_eq!(
+            m.read_path("/small.txt").expect("read small.txt"),
+            b"hello btrfs"
+        );
+        assert_eq!(
+            m.read_path("/empty.txt").expect("read empty.txt"),
+            Vec::<u8>::new()
+        );
+    }
+    {
+        let mut m = scratch.open_rw();
+        m.rename(b"/small.txt", b"/empty.txt", true)
+            .expect("rename replacing empty.txt");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/empty.txt").expect("read replaced empty.txt"),
+        b"hello btrfs"
+    );
+    assert!(
+        matches!(m.resolve(b"/small.txt"), Err(Error::NotFound)),
+        "the replaced file's old name is still present"
+    );
+}

@@ -13,11 +13,14 @@
 #   3. is refused for a write running past the end of /nocow/data.bin;
 #   4. truncates /nocow/data.bin down to 8192 bytes and extends it to
 #      16384;
+#   5. renames /small.txt to /renamed.txt, /dir to /moved-dir, and
+#      replaces /empty.txt with /renamed.txt;
 #
 # and then `btrfs check` must find nothing wrong with the image, and the
 # Linux kernel must mount it and read /nocow/data.bin as the fixture's
 # first 8192 bytes with exactly those 46 bytes replaced followed by 8192
-# zeros, and /pattern.bin unchanged.
+# zeros, /pattern.bin unchanged, /small.txt and /dir gone, /empty.txt is
+# "hello btrfs", and /moved-dir/nested/deep/leaf.txt is "level three".
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -85,6 +88,24 @@ else
   fail "the driver did not extend /nocow/data.bin: $(cat "$work/err")"
 fi
 
+if "$bin" rename "$copy" /small.txt /renamed.txt >/dev/null 2>"$work/err"; then
+  ok "the driver renamed /small.txt to /renamed.txt"
+else
+  fail "the driver did not rename /small.txt: $(cat "$work/err")"
+fi
+
+if "$bin" rename "$copy" /dir /moved-dir >/dev/null 2>"$work/err"; then
+  ok "the driver renamed /dir to /moved-dir"
+else
+  fail "the driver did not rename /dir: $(cat "$work/err")"
+fi
+
+if "$bin" rename "$copy" /renamed.txt /empty.txt --replace >/dev/null 2>"$work/err"; then
+  ok "the driver replaced /empty.txt with the renamed file"
+else
+  fail "the driver did not replace /empty.txt: $(cat "$work/err")"
+fi
+
 # --- the judges ------------------------------------------------------------
 
 if btrfs check --readonly "$copy" >"$work/check.log" 2>&1; then
@@ -115,6 +136,16 @@ if got != want:
 with open(f"{mnt}/pattern.bin", "rb") as f:
     if f.read() != pattern(3 * 1024 * 1024):
         bad.append("pattern.bin changed")
+import os
+for old in ("small.txt", "dir", "renamed.txt"):
+    if os.path.lexists(f"{mnt}/{old}"):
+        bad.append(f"{old} is still present")
+with open(f"{mnt}/empty.txt", "rb") as f:
+    if f.read() != b"hello btrfs":
+        bad.append("empty.txt is not the replaced file")
+with open(f"{mnt}/moved-dir/nested/deep/leaf.txt", "rb") as f:
+    if f.read() != b"level three":
+        bad.append("moved-dir/nested/deep/leaf.txt changed")
 for b in bad:
     print(f"kernel read: {b}", file=sys.stderr)
 sys.exit(1 if bad else 0)
