@@ -88,6 +88,43 @@ host = "vm"
 command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/vm/win-overwrite-via-mount.ps1' -HarnessRoot '{vm.harness_root}' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}' -Offset '{step.offset}' -Content '{step.content}' -Expect '{step.expect}'"
 expect_exit = 0
 
+# This repository's op: it opens an existing file without truncating it
+# and sets its length, the one truncate the driver makes.
+[ops.win-truncate-via-mount]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/vm/win-truncate-via-mount.ps1' -HarnessRoot '{vm.harness_root}' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}' -Size '{step.size}'"
+expect_exit = 0
+
+# The harness's generic op: create or overwrite a whole file on a mount.
+# With `--rw`, a file that does not exist is created and written.
+[ops.win-write]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-write.ps1' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}' -Content '{step.content}'"
+expect_exit = 0
+
 [mount]
 command    = "{binary} mount {image} --drive {drive} {extra}"
 ready_line = "btrfs mounted at"
+
+# The harness's rename op: Move-Item within the mount, with --rw.
+[ops.win-rename-via-mount]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-rename.ps1' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -From '{step.from}' -To '{step.to}'"
+expect_exit = 0
+
+# The harness's generic op: remove a file from a mount, with --rw.
+[ops.win-unlink]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-unlink.ps1' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}'"
+expect_exit = 0
+
+# The harness's generic ops: create and remove a directory on a mount.
+[ops.win-mkdir]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-mkdir.ps1' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}'"
+expect_exit = 0
+
+[ops.win-rmdir]
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-rmdir.ps1' -BinaryCmd '{vm.workdir}/target/release/btrfs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'btrfs mounted at' -Drive '{step.drive}' -Path '{step.path}'"
+expect_exit = 0

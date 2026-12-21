@@ -120,46 +120,110 @@ fn a_write_that_would_grow_the_file_is_refused_and_writes_nothing() {
     );
 }
 
-/// An ordinary copy-on-write file is neither offered nor written: an
-/// in-place write there would leave the checksum and extent trees
-/// describing data that is no longer on disk.
+/// An ordinary copy-on-write file is offered for writing and is written
+/// copy-on-write: its bytes outside the write stay as they were, and a
+/// fresh read-only mount sees the new bytes.
 #[test]
-fn a_copy_on_write_file_is_not_offered_and_is_refused() {
+fn a_copy_on_write_file_is_offered_and_overwritten() {
     let scratch = Scratch::new("cow");
+    let data = b"overwritten";
+    let mut want = pattern(3 * 1024 * 1024);
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(b"/pattern.bin").expect("resolve");
-        assert!(!m.offers_write(true, &target.inode));
-        assert!(!m.can_write(&target).expect("can_write"));
-        let r = m.write_in_place(&target, 0, b"overwritten");
-        assert!(
-            matches!(r, Err(Error::UnsupportedFeature(_))),
-            "a copy-on-write file gave {r:?}"
-        );
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write"));
+        let n = m.write(&target, 0, data).expect("write copy-on-write file");
+        assert_eq!(n, data.len());
+        want[..data.len()].copy_from_slice(data);
     }
     assert!(
-        scratch.reread("/pattern.bin") == pattern(3 * 1024 * 1024),
-        "the refused write changed pattern.bin"
+        scratch.reread("/pattern.bin") == want,
+        "the copy-on-write write did not land in pattern.bin"
     );
 }
 
-/// A file reached through another subvolume is read-only: the handle into
-/// that tree cannot write.
+/// A new file is written and grown to a new size on a `--rw` mount, and a
+/// fresh read-only mount reads back exactly the bytes written, with zeros
+/// in the hole between them.
 #[test]
-fn a_file_in_another_subvolume_is_refused_as_read_only() {
-    let scratch = Scratch::new("subvol");
+fn a_rw_mount_writes_and_grows_a_new_file() {
+    let scratch = Scratch::new("write-new");
+    let first = b"hello new file";
+    let last = b"grown";
     {
-        let m = scratch.open_rw();
-        let target = m.resolve(b"/subvol/inside.txt").expect("resolve");
-        assert!(target.tree.is_some(), "inside.txt is in another tree");
-        assert!(!m.can_write(&target).expect("can_write"));
-        let r = m.write_in_place(&target, 0, b"x");
-        assert!(
-            matches!(r, Err(Error::ReadOnly)),
-            "another subvolume gave {r:?}"
+        let mut m = scratch.open_rw();
+        m.create(b"/written.txt", 0o644).expect("create written.txt");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write"));
+        m.write(&target, 0, first).expect("write new file");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        m.write(&target, 4096, last).expect("grow new file");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        assert_eq!(
+            target.inode.size,
+            4096 + last.len() as u64,
+            "the file did not grow to the write's end"
         );
     }
-    assert_eq!(scratch.reread("/subvol/inside.txt"), b"inside a subvolume");
+    let mut want = first.to_vec();
+    want.resize(4096, 0);
+    want.extend_from_slice(last);
+    assert_eq!(
+        scratch.reread("/written.txt"),
+        want,
+        "a fresh read-only mount did not read the written and grown file back"
+    );
+}
+
+/// A file in a writable non-default subvolume that a read-only snapshot
+/// shares is written copy-on-write: the subvolume sees the new bytes and
+/// the snapshot keeps the bytes it was taken with.
+#[test]
+fn a_writable_subvolume_file_is_written_and_leaves_its_snapshot_unchanged() {
+    let scratch = Scratch::new("subvol-write");
+    let data = b"written in a subvolume";
+    {
+        let mut m = scratch.open_rw();
+        let target = m.resolve(b"/subvol/inside.txt").expect("resolve");
+        assert!(target.tree.is_some(), "inside.txt is in another tree");
+        assert!(m.can_write(&target).expect("can_write"));
+        let n = m
+            .write(&target, 0, data)
+            .expect("write file in writable subvolume");
+        assert_eq!(n, data.len());
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/subvol/inside.txt")
+            .expect("read written subvolume file"),
+        data
+    );
+    assert_eq!(
+        m.read_path("/snap/inside.txt").expect("read snapshot file"),
+        b"inside a subvolume",
+        "writing the subvolume file changed the snapshot"
+    );
+}
+
+/// A file in a read-only snapshot is not offered for writing and is
+/// refused as read-only, leaving the snapshot unchanged.
+#[test]
+fn a_read_only_snapshot_file_is_refused_as_read_only() {
+    let scratch = Scratch::new("snap-ro");
+    {
+        let mut m = scratch.open_rw();
+        let target = m.resolve(b"/snap/inside.txt").expect("resolve");
+        assert!(target.tree.is_some(), "inside.txt is in another tree");
+        assert!(!m.can_write(&target).expect("can_write"));
+        let r = m.write(&target, 0, b"x");
+        assert!(
+            matches!(r, Err(Error::ReadOnly)),
+            "a read-only snapshot gave {r:?}"
+        );
+    }
+    assert_eq!(scratch.reread("/snap/inside.txt"), b"inside a subvolume");
 }
 
 /// A mount opened without `--rw` offers nothing and writes nothing, the
@@ -175,5 +239,215 @@ fn a_read_only_mount_offers_nothing_and_refuses_every_write() {
     assert!(
         matches!(r, Err(Error::ReadOnly)),
         "a read-only mount gave {r:?}"
+    );
+}
+
+/// On a `--rw` mount a directory of the default subvolume is offered for
+/// writing, so Windows does not mark it read-only and refuse new entries.
+#[test]
+fn a_rw_mount_offers_a_directory_for_creating_entries() {
+    let scratch = Scratch::new("offers-dir");
+    let m = scratch.open_rw();
+    let root = m.resolve(b"/").expect("resolve /");
+    assert!(
+        m.offers_write(true, &root.inode),
+        "a --rw mount marked the root directory read-only"
+    );
+    assert!(m.can_write(&root).expect("can_write on the root directory"));
+}
+
+/// Creating an empty file and an empty directory on a `--rw` mount lands
+/// in the image: both are listed after a fresh read-only mount, the file
+/// reads as zero bytes and the directory is empty.
+#[test]
+fn a_rw_mount_creates_an_empty_file_and_directory() {
+    let scratch = Scratch::new("create");
+    {
+        let mut m = scratch.open_rw();
+        m.create(b"/created.txt", 0o644).expect("create file");
+        m.mkdir(b"/created-dir", 0o755).expect("mkdir");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/created.txt").expect("read created file"),
+        Vec::<u8>::new()
+    );
+    let root = m.children(b"/").expect("list /");
+    for name in ["created.txt", "created-dir"] {
+        assert!(
+            root.iter().any(|c| c.name == name.as_bytes()),
+            "{name} is not listed after the write"
+        );
+    }
+    let dir = m.resolve(b"/created-dir").expect("resolve created-dir");
+    assert!(dir.inode.is_dir(), "created-dir is not a directory");
+    assert!(
+        m.children(b"/created-dir").expect("list created-dir").is_empty(),
+        "created-dir is not empty"
+    );
+}
+
+/// Truncating a file down or extending it up on a `--rw` mount changes
+/// its length and zero-fills the extension, visible after a fresh
+/// read-only mount.
+#[test]
+fn a_rw_mount_truncates_down_and_extends_up() {
+    let scratch = Scratch::new("truncate");
+    {
+        let mut m = scratch.open_rw();
+        m.truncate(b"/nocow/data.bin", 4096).expect("truncate down");
+    }
+    assert_eq!(
+        scratch.reread(NOCOW),
+        pattern(4096),
+        "truncating down did not cut the file to 4096 bytes"
+    );
+    {
+        let mut m = scratch.open_rw();
+        m.truncate(b"/nocow/data.bin", 8192).expect("truncate up");
+    }
+    let got = scratch.reread(NOCOW);
+    let mut want = pattern(4096);
+    want.extend_from_slice(&vec![0u8; 4096]);
+    assert_eq!(
+        got, want,
+        "extending up did not zero-fill the file to 8192 bytes"
+    );
+}
+
+/// Renaming a file and a directory on a `--rw` mount moves the names in
+/// the image: after a fresh read-only mount the old names are gone and
+/// the new ones name the same contents.
+#[test]
+fn a_rw_mount_renames_a_file_and_a_directory() {
+    let scratch = Scratch::new("rename");
+    {
+        let mut m = scratch.open_rw();
+        m.rename(b"/small.txt", b"/renamed.txt", false)
+            .expect("rename file");
+        m.rename(b"/dir", b"/moved-dir", false)
+            .expect("rename directory");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/renamed.txt").expect("read renamed.txt"),
+        b"hello btrfs"
+    );
+    assert!(
+        matches!(m.resolve(b"/small.txt"), Err(Error::NotFound)),
+        "the old file name is still present"
+    );
+    assert!(
+        matches!(m.resolve(b"/dir"), Err(Error::NotFound)),
+        "the old directory name is still present"
+    );
+    assert_eq!(
+        m.read_path("/moved-dir/nested/deep/leaf.txt")
+            .expect("read moved-dir/nested/deep/leaf.txt"),
+        b"level three"
+    );
+}
+
+/// Renaming onto an existing file with replace succeeds and the old name
+/// is gone; without replace it is refused and both names stay as they
+/// were.
+#[test]
+fn a_rw_mount_renames_over_an_existing_file_only_when_replacing() {
+    let scratch = Scratch::new("replace");
+    {
+        let mut m = scratch.open_rw();
+        let r = m.rename(b"/small.txt", b"/empty.txt", false);
+        assert!(
+            matches!(r, Err(Error::UnsupportedFeature(_))),
+            "renaming over an existing file without replace gave {r:?}"
+        );
+    }
+    {
+        let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+        assert_eq!(
+            m.read_path("/small.txt").expect("read small.txt"),
+            b"hello btrfs"
+        );
+        assert_eq!(
+            m.read_path("/empty.txt").expect("read empty.txt"),
+            Vec::<u8>::new()
+        );
+    }
+    {
+        let mut m = scratch.open_rw();
+        m.rename(b"/small.txt", b"/empty.txt", true)
+            .expect("rename replacing empty.txt");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/empty.txt").expect("read replaced empty.txt"),
+        b"hello btrfs"
+    );
+    assert!(
+        matches!(m.resolve(b"/small.txt"), Err(Error::NotFound)),
+        "the replaced file's old name is still present"
+    );
+}
+
+/// Deleting a file and an empty directory on a `--rw` mount removes
+/// them from the image: after a fresh read-only mount neither is there,
+/// and the rest of the volume is unchanged.
+#[test]
+fn a_rw_mount_deletes_a_file_and_an_empty_directory() {
+    let scratch = Scratch::new("delete");
+    {
+        let mut m = scratch.open_rw();
+        m.mkdir(b"/gone-dir", 0o755).expect("mkdir gone-dir");
+        m.delete(b"/gone-dir").expect("delete gone-dir");
+        m.delete(b"/nocow/data.bin").expect("delete data.bin");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert!(
+        matches!(m.resolve(b"/gone-dir"), Err(Error::NotFound)),
+        "the deleted directory is still present"
+    );
+    assert!(
+        matches!(m.resolve(b"/nocow/data.bin"), Err(Error::NotFound)),
+        "the deleted file is still present"
+    );
+    assert_eq!(
+        m.read_path("/small.txt").expect("read small.txt"),
+        b"hello btrfs"
+    );
+}
+
+/// Deleting a non-empty directory, a file inside another subvolume or
+/// anything on a read-only mount is refused and leaves the image as it
+/// was.
+#[test]
+fn deleting_a_non_empty_directory_another_subvolume_or_read_only_is_refused() {
+    let scratch = Scratch::new("delete-refused");
+    {
+        let mut m = scratch.open_rw();
+        assert!(
+            m.delete(b"/dir").is_err(),
+            "deleting non-empty /dir was accepted"
+        );
+        assert_eq!(
+            m.delete(b"/subvol/inside.txt"),
+            Err(Error::ReadOnly),
+            "deleting inside another subvolume was not refused as read-only"
+        );
+    }
+    let mut m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/dir/nested/deep/leaf.txt")
+            .expect("read leaf.txt"),
+        b"level three"
+    );
+    assert_eq!(
+        m.read_path("/subvol/inside.txt")
+            .expect("read subvol/inside.txt"),
+        b"inside a subvolume"
+    );
+    assert_eq!(
+        m.delete(b"/small.txt"),
+        Err(Error::ReadOnly),
+        "a read-only mount deleted /small.txt"
     );
 }

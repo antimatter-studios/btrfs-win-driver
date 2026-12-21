@@ -57,11 +57,13 @@ enum Cmd {
         img: ImgArg,
         path: String,
     },
-    /// Overwrite bytes of an existing file in place, from stdin.
+    /// Write bytes to an existing file from stdin, at OFFSET.
     ///
-    /// Only what rust-fs-btrfs can write: a `nodatacow` file of the default
-    /// subvolume, inside its current size, on unshared, uncompressed,
-    /// allocated extents. Anything else is refused with the reason.
+    /// A `nodatacow` file is overwritten in place where it has blocks;
+    /// any other write, or one growing the file, allocates copy-on-write.
+    /// A file in a writable non-default subvolume is written through
+    /// that subvolume, copying shared snapshot extents on write; a file
+    /// in a read-only subvolume or snapshot is refused as read-only.
     Write {
         #[command(flatten)]
         img: ImgArg,
@@ -69,6 +71,40 @@ enum Cmd {
         /// Byte offset in the file to write at.
         #[arg(long, default_value_t = 0)]
         offset: u64,
+    },
+    /// Create an empty regular file in the default subvolume.
+    Create {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
+    },
+    /// Set the length of an existing regular file.
+    ///
+    /// Only what rust-fs-btrfs can truncate: a file of the default
+    /// subvolume. Shrinking releases what lies past the new end, and
+    /// growing records a hole; anything else is refused with the reason.
+    Truncate {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
+        /// New length of the file in bytes.
+        size: u64,
+    },
+    /// Move a file or directory name within the default subvolume.
+    Rename {
+        #[command(flatten)]
+        img: ImgArg,
+        from: String,
+        to: String,
+        /// Replace a name already at TO.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Delete a file or an empty directory from the default subvolume.
+    Delete {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
     },
     /// Foreground auto-mount watcher (development).
     Watch,
@@ -84,9 +120,13 @@ enum Cmd {
         drive: String,
         #[arg(long)]
         part: Option<usize>,
-        /// Accept in-place overwrites of `nodatacow` files, the only
-        /// writes rust-fs-btrfs makes. Creating, growing, truncating,
-        /// renaming and deleting are still refused.
+        /// Accept writes rust-fs-btrfs makes: overwrites and writes
+        /// that grow a file (copy-on-write for an ordinary file and in
+        /// place for `nodatacow` blocks) in the default subvolume or a
+        /// writable non-default subvolume, creating files and
+        /// directories, truncating, renaming and deleting in the default
+        /// subvolume. A file in a read-only subvolume or snapshot is
+        /// still refused as read-only.
         #[arg(long)]
         rw: bool,
     },
@@ -160,15 +200,51 @@ fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
     use std::io::Read;
     let mut data = Vec::new();
     std::io::stdin().read_to_end(&mut data)?;
-    let m = mount::Mount::open_rw(&img.image, img.part)
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
         .with_context(|| format!("opening {} for writing", img.image.display()))?;
     let target = m
         .resolve(path.as_bytes())
         .map_err(|e| anyhow!("lookup {path}: {e}"))?;
     let n = m
-        .write_in_place(&target, offset, &data)
+        .write(&target, offset, &data)
         .map_err(|e| anyhow!("write {path} at {offset}: {e}"))?;
     println!("wrote {n} bytes to {path} at {offset}");
+    Ok(())
+}
+
+fn cmd_create(img: &ImgArg, path: &str) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.create(path.as_bytes(), 0o644)
+        .map_err(|e| anyhow!("create {path}: {e}"))?;
+    println!("created {path}");
+    Ok(())
+}
+
+fn cmd_truncate(img: &ImgArg, path: &str, size: u64) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.truncate(path.as_bytes(), size)
+        .map_err(|e| anyhow!("truncate {path} to {size}: {e}"))?;
+    println!("truncated {path} to {size} bytes");
+    Ok(())
+}
+
+fn cmd_rename(img: &ImgArg, from: &str, to: &str, replace: bool) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.rename(from.as_bytes(), to.as_bytes(), replace)
+        .map_err(|e| anyhow!("rename {from} to {to}: {e}"))?;
+    println!("renamed {from} to {to}");
+    Ok(())
+}
+
+fn cmd_delete(img: &ImgArg, path: &str) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.delete(path.as_bytes())
+        .map_err(|e| anyhow!("delete {path}: {e}"))?;
+    println!("deleted {path}");
     Ok(())
 }
 
@@ -178,6 +254,15 @@ fn main() -> Result<()> {
         Cmd::Ls { img, path } => cmd_ls(&img, &path),
         Cmd::Cat { img, path } => cmd_cat(&img, &path),
         Cmd::Write { img, path, offset } => cmd_write(&img, &path, offset),
+        Cmd::Create { img, path } => cmd_create(&img, &path),
+        Cmd::Truncate { img, path, size } => cmd_truncate(&img, &path, size),
+        Cmd::Rename {
+            img,
+            from,
+            to,
+            replace,
+        } => cmd_rename(&img, &from, &to, replace),
+        Cmd::Delete { img, path } => cmd_delete(&img, &path),
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),

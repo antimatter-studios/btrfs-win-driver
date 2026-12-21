@@ -1,6 +1,6 @@
 {
   "_format": "v2",
-  "_doc": "btrfs-win-driver matrix. Every scenario runs on btrfs-content.img, made by scripts/build-fixtures.sh: mkfs.btrfs -L WINTEST, then populated by the Linux kernel with the files its comments describe. Host-side scenarios read it with btrfs.exe; win-mount-* mount it read-only through WinFsp, and rw-* mount it with --rw and overwrite bytes in place through it. Sizes and hashes are of the content that script writes.",
+  "_doc": "btrfs-win-driver matrix. Every scenario runs on btrfs-content.img, made by scripts/build-fixtures.sh: mkfs.btrfs -L WINTEST, then populated by the Linux kernel with the files its comments describe. Host-side scenarios read it with btrfs.exe; win-mount-* mount it read-only through WinFsp, and rw-* mount it with --rw to create, write, overwrite, truncate, rename and delete through it. Sizes and hashes are of the content that script writes.",
   "scenarios": {
     "basic-info-volume": {
       "status": "pending",
@@ -401,11 +401,11 @@
         }
       ]
     },
-    "rw-copy-on-write-file-refused": {
+    "rw-truncate-nocow": {
       "status": "pending",
       "image": "btrfs-content.img",
       "_attempts": [],
-      "_notes": "Mounted with --rw, opening pattern.bin (an ordinary copy-on-write file) for writing is refused when it is opened, not later by the lazy writer; mounted again, it is unchanged.",
+      "_notes": "Mounted with --rw, nocow/data.bin is truncated down to 4096 bytes and then extended to 8192; mounted again read-only, it is the first 4096 bytes of the pattern followed by 4096 zeros. The hash is of that content.",
       "recipe": [
         {
           "op": "build-btrfs-image"
@@ -416,20 +416,25 @@
           "dest": "{vm.workdir}/btrfs-content.img"
         },
         {
-          "op": "win-overwrite-via-mount",
-          "path": "/pattern.bin",
-          "offset": "65530",
-          "content": "written through WinFsp, in place",
-          "expect": "refused",
+          "op": "win-truncate-via-mount",
+          "path": "/nocow/data.bin",
+          "size": "4096",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-truncate-via-mount",
+          "path": "/nocow/data.bin",
+          "size": "8192",
           "drive": "Z",
           "extra": "--rw"
         },
         {
           "op": "win-cat-via-mount",
-          "path": "/pattern.bin",
+          "path": "/nocow/data.bin",
           "expect_content": "__none__",
-          "expect_size": "3145728",
-          "expect_sha256": "ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9",
+          "expect_size": "8192",
+          "expect_sha256": "9e1c5cdada22272455721d04fe39b2917851119d39443dc9762ba923eb0edfb6",
           "drive": "Z"
         }
       ]
@@ -462,6 +467,204 @@
           "expect_content": "__none__",
           "expect_size": "1048576",
           "expect_sha256": "82d2c958df6a38a76154b28789469c4a29920c47d8f839d5bb74315116324f33",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-overwrite-cow": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, 32 bytes overwrite /pattern.bin (an ordinary copy-on-write file) across a 64 KiB boundary through WinFsp, allocating new extents; mounted again read-only, the file is the pattern with exactly those bytes replaced. The hash is of that content.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-overwrite-via-mount",
+          "path": "/pattern.bin",
+          "offset": "65530",
+          "content": "written through WinFsp, in place",
+          "expect": "written",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/pattern.bin",
+          "expect_content": "__none__",
+          "expect_size": "3145728",
+          "expect_sha256": "c3201ca465dba7b3199d45bb3bba2c4195c585c43a13a07c9ae151c224786a61",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-write-new-file": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, a new file is created and written through WinFsp; mounted again read-only, it holds exactly those bytes and the root lists it.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-write",
+          "path": "/new.txt",
+          "content": "new file written through WinFsp",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/new.txt",
+          "expect_content": "__none__",
+          "expect_size": "31",
+          "expect_sha256": "85de6d98fea51451b93141896cb317562124ff60dbab959fd00acd90e813f3be",
+          "drive": "Z"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow,new.txt",
+          "expect_count": "15",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-rename-file": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, small.txt is renamed to renamed.txt through the mount; mounted again read-only, the new name holds the same bytes and the old name is gone.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-rename-via-mount",
+          "from": "/small.txt",
+          "to": "/renamed.txt",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
+          "expect_count": "14",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/renamed.txt",
+          "expect_content": "__none__",
+          "expect_size": "11",
+          "expect_sha256": "1b631232c4e7ee78cbbe11b8cdafc4e230e32fed112dc4e4bb56502ec9526031",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-delete-file-and-empty-dir": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, /nocow/data.bin is deleted and an empty directory is created and removed through the mount; mounted again read-only, /nocow is empty and the root has no new directory.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-unlink",
+          "path": "/nocow/data.bin",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-mkdir",
+          "path": "/gone-dir",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-rmdir",
+          "path": "/gone-dir",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/nocow",
+          "expect_names_csv": ".,..",
+          "expect_count": "2",
+          "drive": "Z"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow",
+          "expect_count": "14",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-write-subvolume-cow": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, /subvol/inside.txt, a file in a writable non-default subvolume shared with the read-only snapshot /snap, is overwritten through WinFsp; mounted again read-only, /subvol/inside.txt holds the new bytes and /snap/inside.txt still holds the snapshot's original bytes.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-overwrite-via-mount",
+          "path": "/subvol/inside.txt",
+          "offset": "0",
+          "content": "written in a subvolume",
+          "expect": "written",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/subvol/inside.txt",
+          "expect_content": "__none__",
+          "expect_size": "22",
+          "expect_sha256": "aa5511f48983b7a842cd10845bf12c0cfc0f2fd06fb0e005147be3e256c37022",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/snap/inside.txt",
+          "expect_content": "__none__",
+          "expect_size": "18",
+          "expect_sha256": "c9dad3d81682bcee14ce5d87d946c9d9d343be239e0e1fe0c2f40065cf7588ff",
           "drive": "Z"
         }
       ]
