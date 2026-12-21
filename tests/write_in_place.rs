@@ -226,6 +226,70 @@ fn a_read_only_snapshot_file_is_refused_as_read_only() {
     assert_eq!(scratch.reread("/snap/inside.txt"), b"inside a subvolume");
 }
 
+/// An in-place write moves the file's mtime and ctime to the write, and
+/// leaves its access time where it was, visible after a fresh read-only
+/// mount.
+#[test]
+fn an_in_place_write_updates_the_timestamps() {
+    let scratch = Scratch::new("timestamps-in-place");
+    let (before_atime, before_mtime, before_ctime) = {
+        let m = Mount::open(scratch.path(), None).expect("open read-only");
+        let inode = m.resolve(NOCOW.as_bytes()).expect("resolve").inode;
+        (inode.atime, inode.mtime, inode.ctime)
+    };
+    {
+        let m = scratch.open_rw();
+        let target = m.resolve(NOCOW.as_bytes()).expect("resolve");
+        m.write_in_place(&target, 4090, b"timestamped in place")
+            .expect("write_in_place");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    let inode = m.resolve(NOCOW.as_bytes()).expect("resolve").inode;
+    assert_eq!(inode.atime, before_atime, "the write changed atime");
+    assert!(
+        (inode.mtime.sec, inode.mtime.nsec) > (before_mtime.sec, before_mtime.nsec),
+        "the write left mtime at {before_mtime:?}, now {:?}",
+        inode.mtime
+    );
+    assert!(
+        (inode.ctime.sec, inode.ctime.nsec) > (before_ctime.sec, before_ctime.nsec),
+        "the write left ctime at {before_ctime:?}, now {:?}",
+        inode.ctime
+    );
+}
+
+/// A copy-on-write write that keeps the file's length moves its mtime and
+/// ctime too, and leaves its access time alone, visible after a fresh
+/// read-only mount.
+#[test]
+fn a_copy_on_write_write_updates_the_timestamps() {
+    let scratch = Scratch::new("timestamps-write");
+    let (before_atime, before_mtime, before_ctime) = {
+        let m = Mount::open(scratch.path(), None).expect("open read-only");
+        let inode = m.resolve(b"/pattern.bin").expect("resolve").inode;
+        (inode.atime, inode.mtime, inode.ctime)
+    };
+    {
+        let mut m = scratch.open_rw();
+        let target = m.resolve(b"/pattern.bin").expect("resolve");
+        m.write(&target, 4090, b"timestamped copy-on-write")
+            .expect("write copy-on-write file");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    let inode = m.resolve(b"/pattern.bin").expect("resolve").inode;
+    assert_eq!(inode.atime, before_atime, "the write changed atime");
+    assert!(
+        (inode.mtime.sec, inode.mtime.nsec) > (before_mtime.sec, before_mtime.nsec),
+        "the write left mtime at {before_mtime:?}, now {:?}",
+        inode.mtime
+    );
+    assert!(
+        (inode.ctime.sec, inode.ctime.nsec) > (before_ctime.sec, before_ctime.nsec),
+        "the write left ctime at {before_ctime:?}, now {:?}",
+        inode.ctime
+    );
+}
+
 /// A mount opened without `--rw` offers nothing and writes nothing, the
 /// nodatacow file included.
 #[test]
