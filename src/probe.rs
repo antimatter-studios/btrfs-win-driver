@@ -91,16 +91,62 @@ mod tests {
         assert!(!is_btrfs(&vec![0u8; PROBE_BYTES]));
     }
 
-    /// The skeleton's watcher and service probe a 4 KiB window from the
-    /// start of each partition. Btrfs's magic is outside it, so auto-mount
-    /// through the skeleton cannot see a Btrfs volume until the skeleton
-    /// reads further. This pins that fact; when the skeleton changes, this
-    /// test is the one to revisit.
+    /// A disk image in memory. A read past its end fails, as a device's
+    /// does.
+    struct Mem(Vec<u8>);
+
+    impl winfsp_fs_skeleton::device::BlockSource for Mem {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let start = usize::try_from(offset).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let end = start
+                .checked_add(buf.len())
+                .filter(|&end| end <= self.0.len())
+                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            buf.copy_from_slice(&self.0[start..end]);
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+    }
+
+    /// Where the partition under test starts on the disk: past the first
+    /// MiB, as a partitioning tool puts it.
+    const PART: usize = 1 << 20;
+
+    /// The skeleton's watcher and service probe a backend for the window
+    /// `FsBackend::PROBE_BYTES` asks for, and `BtrfsBackend` declares
+    /// `PROBE_BYTES`, so the probe reaches Btrfs's 64 KiB + 0x40 magic
+    /// and detects the partition. Non-Btrfs data is still not a match.
     #[test]
-    fn a_four_kib_probe_window_cannot_see_the_magic() {
-        const SKELETON_PROBE_WINDOW: usize = 4096;
-        const { assert!(PROBE_BYTES > SKELETON_PROBE_WINDOW) };
-        let buf = with_magic_at(MAGIC_OFFSET);
-        assert!(!is_btrfs(&buf[..SKELETON_PROBE_WINDOW]));
+    fn the_probe_window_reaches_the_magic_and_detects_btrfs() {
+        use crate::BtrfsBackend;
+        use winfsp_fs_skeleton::probe::{detect_at, probe_len, PROBE_SECTOR};
+        use winfsp_fs_skeleton::FsBackend;
+
+        let window = probe_len(BtrfsBackend::PROBE_BYTES);
+        assert!(
+            window >= PROBE_BYTES,
+            "the skeleton probes {window} bytes, Btrfs's magic needs {PROBE_BYTES}"
+        );
+        assert_eq!(
+            window % PROBE_SECTOR,
+            0,
+            "a {window}-byte window is not whole sectors"
+        );
+
+        let mut bytes = vec![0u8; PART + window + 4096];
+        bytes[PART + MAGIC_OFFSET..PART + PROBE_BYTES].copy_from_slice(b"_BHRfS_M");
+        assert!(
+            detect_at::<BtrfsBackend, _>(&Mem(bytes), PART as u64),
+            "the skeleton's probe did not detect a Btrfs magic at {MAGIC_OFFSET:#x}"
+        );
+
+        let empty = vec![0u8; PART + window + 4096];
+        assert!(
+            !detect_at::<BtrfsBackend, _>(&Mem(empty), PART as u64),
+            "the skeleton's probe matched a partition with no Btrfs magic"
+        );
     }
 }

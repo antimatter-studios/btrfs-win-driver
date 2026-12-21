@@ -4,22 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
-use winfsp_fs_skeleton::FsBackend;
-
-use btrfs_win_driver::{mount, probe};
-
-struct BtrfsBackend;
-
-impl FsBackend for BtrfsBackend {
-    const FS_NAME: &'static str = "btrfs";
-    const SERVICE_NAME: &'static str = "BtrfsWatcher";
-    const LAUNCHER_SERVICE_CLASS: &'static str = "btrfs-mount";
-    const FILE_EXTENSION: &'static str = "img";
-
-    fn detect(bytes: &[u8]) -> bool {
-        probe::is_btrfs(bytes)
-    }
-}
+use btrfs_win_driver::{mount, BtrfsBackend};
 
 #[derive(Parser)]
 #[command(

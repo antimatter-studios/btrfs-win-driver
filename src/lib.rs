@@ -5,3 +5,20 @@
 
 pub mod mount;
 pub mod probe;
+
+use winfsp_fs_skeleton::FsBackend;
+
+/// The Btrfs backend the watcher, the service and the CLI identify to
+/// `winfsp-fs-skeleton`.
+pub struct BtrfsBackend;
+
+impl FsBackend for BtrfsBackend {
+    const FS_NAME: &'static str = "btrfs";
+    const SERVICE_NAME: &'static str = "BtrfsWatcher";
+    const LAUNCHER_SERVICE_CLASS: &'static str = "btrfs-mount";
+    const FILE_EXTENSION: &'static str = "img";
+
+    fn detect(bytes: &[u8]) -> bool {
+        probe::is_btrfs(bytes)
+    }
+}
