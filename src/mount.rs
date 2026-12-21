@@ -191,6 +191,12 @@ impl Mount {
             len,
             writable,
         });
+        // rust-fs-btrfs 0.12.0 deprecates the read-only opener for one
+        // release: `BtrfsVolume::open` validates through the same mount
+        // but only lends it, while the write path here needs to own the
+        // `Filesystem` for its committed transactions. Open read-only
+        // through the deprecated opener until the volume lends an owned one.
+        #[allow(deprecated)]
         let mounted = if writable {
             Filesystem::mount_rw(device.clone() as Arc<dyn BlockDevice>)
         } else {
