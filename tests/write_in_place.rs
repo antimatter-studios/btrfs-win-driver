@@ -324,3 +324,66 @@ fn a_rw_mount_renames_over_an_existing_file_only_when_replacing() {
         "the replaced file's old name is still present"
     );
 }
+
+/// Deleting a file and an empty directory on a `--rw` mount removes
+/// them from the image: after a fresh read-only mount neither is there,
+/// and the rest of the volume is unchanged.
+#[test]
+fn a_rw_mount_deletes_a_file_and_an_empty_directory() {
+    let scratch = Scratch::new("delete");
+    {
+        let mut m = scratch.open_rw();
+        m.mkdir(b"/gone-dir", 0o755).expect("mkdir gone-dir");
+        m.delete(b"/gone-dir").expect("delete gone-dir");
+        m.delete(b"/nocow/data.bin").expect("delete data.bin");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert!(
+        matches!(m.resolve(b"/gone-dir"), Err(Error::NotFound)),
+        "the deleted directory is still present"
+    );
+    assert!(
+        matches!(m.resolve(b"/nocow/data.bin"), Err(Error::NotFound)),
+        "the deleted file is still present"
+    );
+    assert_eq!(
+        m.read_path("/small.txt").expect("read small.txt"),
+        b"hello btrfs"
+    );
+}
+
+/// Deleting a non-empty directory, a file inside another subvolume or
+/// anything on a read-only mount is refused and leaves the image as it
+/// was.
+#[test]
+fn deleting_a_non_empty_directory_another_subvolume_or_read_only_is_refused() {
+    let scratch = Scratch::new("delete-refused");
+    {
+        let mut m = scratch.open_rw();
+        assert!(
+            m.delete(b"/dir").is_err(),
+            "deleting non-empty /dir was accepted"
+        );
+        assert_eq!(
+            m.delete(b"/subvol/inside.txt"),
+            Err(Error::ReadOnly),
+            "deleting inside another subvolume was not refused as read-only"
+        );
+    }
+    let mut m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/dir/nested/deep/leaf.txt")
+            .expect("read leaf.txt"),
+        b"level three"
+    );
+    assert_eq!(
+        m.read_path("/subvol/inside.txt")
+            .expect("read subvol/inside.txt"),
+        b"inside a subvolume"
+    );
+    assert_eq!(
+        m.delete(b"/small.txt"),
+        Err(Error::ReadOnly),
+        "a read-only mount deleted /small.txt"
+    );
+}

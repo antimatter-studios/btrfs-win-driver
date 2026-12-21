@@ -15,12 +15,17 @@
 #      16384;
 #   5. renames /small.txt to /renamed.txt, /dir to /moved-dir, and
 #      replaces /empty.txt with /renamed.txt;
+#   6. deletes /compressed/lzo.txt, /moved-dir/nested/deep/leaf.txt,
+#      /moved-dir/one.txt and the empty directories /moved-dir/nested/deep,
+#      /moved-dir/nested and /moved-dir, and is refused for /manyentries
+#      (not empty) and /subvol/inside.txt (another subvolume);
 #
 # and then `btrfs check` must find nothing wrong with the image, and the
 # Linux kernel must mount it and read /nocow/data.bin as the fixture's
 # first 8192 bytes with exactly those 46 bytes replaced followed by 8192
-# zeros, /pattern.bin unchanged, /small.txt and /dir gone, /empty.txt is
-# "hello btrfs", and /moved-dir/nested/deep/leaf.txt is "level three".
+# zeros, /pattern.bin unchanged, /small.txt, /dir, /renamed.txt and
+# /compressed/lzo.txt gone, /compressed/zlib.txt still decodes, /empty.txt
+# is "hello btrfs", and /moved-dir and its contents are gone.
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -106,6 +111,32 @@ else
   fail "the driver did not replace /empty.txt: $(cat "$work/err")"
 fi
 
+if "$bin" delete "$copy" /subvol/inside.txt >/dev/null 2>"$work/err"; then
+  fail "the driver deleted /subvol/inside.txt, a file in another subvolume"
+else
+  ok "the driver refused deleting another subvolume: $(tail -1 "$work/err")"
+fi
+
+if "$bin" delete "$copy" /manyentries >/dev/null 2>"$work/err"; then
+  fail "the driver deleted /manyentries, a non-empty directory"
+else
+  ok "the driver refused deleting a non-empty directory: $(tail -1 "$work/err")"
+fi
+
+if "$bin" delete "$copy" /compressed/lzo.txt >/dev/null 2>"$work/err"; then
+  ok "the driver deleted /compressed/lzo.txt"
+else
+  fail "the driver did not delete /compressed/lzo.txt: $(cat "$work/err")"
+fi
+
+for path in /moved-dir/nested/deep/leaf.txt /moved-dir/one.txt /moved-dir/nested/deep /moved-dir/nested /moved-dir; do
+  if "$bin" delete "$copy" "$path" >/dev/null 2>"$work/err"; then
+    ok "the driver deleted $path"
+  else
+    fail "the driver did not delete $path: $(cat "$work/err")"
+  fi
+done
+
 # --- the judges ------------------------------------------------------------
 
 if btrfs check --readonly "$copy" >"$work/check.log" 2>&1; then
@@ -143,9 +174,12 @@ for old in ("small.txt", "dir", "renamed.txt"):
 with open(f"{mnt}/empty.txt", "rb") as f:
     if f.read() != b"hello btrfs":
         bad.append("empty.txt is not the replaced file")
-with open(f"{mnt}/moved-dir/nested/deep/leaf.txt", "rb") as f:
-    if f.read() != b"level three":
-        bad.append("moved-dir/nested/deep/leaf.txt changed")
+for gone in ("compressed/lzo.txt", "moved-dir", "dir/one.txt"):
+    if os.path.lexists(f"{mnt}/{gone}"):
+        bad.append(f"{gone} is still present after deletion")
+with open(f"{mnt}/compressed/zlib.txt", "rb") as f:
+    if not f.read().startswith(b"compressible line 00000000\n"):
+        bad.append("compressed/zlib.txt changed")
 for b in bad:
     print(f"kernel read: {b}", file=sys.stderr)
 sys.exit(1 if bad else 0)
