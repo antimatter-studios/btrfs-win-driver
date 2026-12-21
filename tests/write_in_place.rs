@@ -177,23 +177,53 @@ fn a_rw_mount_writes_and_grows_a_new_file() {
     );
 }
 
-/// A file reached through another subvolume is read-only: the handle into
-/// that tree cannot write.
+/// A file in a writable non-default subvolume that a read-only snapshot
+/// shares is written copy-on-write: the subvolume sees the new bytes and
+/// the snapshot keeps the bytes it was taken with.
 #[test]
-fn a_file_in_another_subvolume_is_refused_as_read_only() {
-    let scratch = Scratch::new("subvol");
+fn a_writable_subvolume_file_is_written_and_leaves_its_snapshot_unchanged() {
+    let scratch = Scratch::new("subvol-write");
+    let data = b"written in a subvolume";
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(b"/subvol/inside.txt").expect("resolve");
         assert!(target.tree.is_some(), "inside.txt is in another tree");
+        assert!(m.can_write(&target).expect("can_write"));
+        let n = m
+            .write(&target, 0, data)
+            .expect("write file in writable subvolume");
+        assert_eq!(n, data.len());
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/subvol/inside.txt")
+            .expect("read written subvolume file"),
+        data
+    );
+    assert_eq!(
+        m.read_path("/snap/inside.txt").expect("read snapshot file"),
+        b"inside a subvolume",
+        "writing the subvolume file changed the snapshot"
+    );
+}
+
+/// A file in a read-only snapshot is not offered for writing and is
+/// refused as read-only, leaving the snapshot unchanged.
+#[test]
+fn a_read_only_snapshot_file_is_refused_as_read_only() {
+    let scratch = Scratch::new("snap-ro");
+    {
+        let mut m = scratch.open_rw();
+        let target = m.resolve(b"/snap/inside.txt").expect("resolve");
+        assert!(target.tree.is_some(), "inside.txt is in another tree");
         assert!(!m.can_write(&target).expect("can_write"));
-        let r = m.write_in_place(&target, 0, b"x");
+        let r = m.write(&target, 0, b"x");
         assert!(
             matches!(r, Err(Error::ReadOnly)),
-            "another subvolume gave {r:?}"
+            "a read-only snapshot gave {r:?}"
         );
     }
-    assert_eq!(scratch.reread("/subvol/inside.txt"), b"inside a subvolume");
+    assert_eq!(scratch.reread("/snap/inside.txt"), b"inside a subvolume");
 }
 
 /// A mount opened without `--rw` offers nothing and writes nothing, the

@@ -20,6 +20,9 @@
 #      /moved-dir/one.txt and the empty directories /moved-dir/nested/deep,
 #      /moved-dir/nested and /moved-dir, and is refused for /manyentries
 #      (not empty) and /subvol/inside.txt (another subvolume);
+#   7. overwrites /subvol/inside.txt in a writable non-default
+#      subvolume shared with the read-only snapshot /snap, and is refused
+#      for /snap/inside.txt in the read-only snapshot;
 #
 # and then `btrfs check` must find nothing wrong with the image, and the
 # Linux kernel must mount it and read /nocow/data.bin as the fixture's
@@ -28,7 +31,9 @@
 # copy-on-write bytes replaced, /grown.txt as the bytes written with
 # zeros in between, /small.txt, /dir, /renamed.txt and
 # /compressed/lzo.txt gone, /compressed/zlib.txt still decodes,
-# /empty.txt is "hello btrfs", and /moved-dir and its contents are gone.
+# /empty.txt is "hello btrfs", /moved-dir and its contents are gone,
+# /subvol/inside.txt is the subvolume payload, and /snap/inside.txt is
+# still "inside a subvolume".
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -68,6 +73,7 @@ cow_offset=4090
 new_payload='a new file written by the driver'
 new_offset=100
 grow_payload='grown past its end'
+subvol_payload='written in a subvolume'
 
 # --- the writes, through the driver --------------------------------------
 
@@ -163,6 +169,18 @@ for path in /moved-dir/nested/deep/leaf.txt /moved-dir/one.txt /moved-dir/nested
   fi
 done
 
+if printf '%s' "$subvol_payload" | "$bin" write "$copy" /subvol/inside.txt --offset 0 >/dev/null 2>"$work/err"; then
+  ok "the driver wrote /subvol/inside.txt in a writable subvolume"
+else
+  fail "the driver did not write /subvol/inside.txt: $(cat "$work/err")"
+fi
+
+if printf 'x' | "$bin" write "$copy" /snap/inside.txt --offset 0 >/dev/null 2>"$work/err"; then
+  fail "the driver wrote /snap/inside.txt in a read-only snapshot"
+else
+  ok "the driver refused writing the read-only snapshot: $(tail -1 "$work/err")"
+fi
+
 # --- the judges ------------------------------------------------------------
 
 if btrfs check --readonly "$copy" >"$work/check.log" 2>&1; then
@@ -173,13 +191,14 @@ else
 fi
 
 if mount -o loop,ro "$copy" "$mnt"; then
-  if python3 -I - "$mnt" "$offset" "$payload" "$cow_offset" "$cow_payload" "$new_offset" "$new_payload" "$grow_payload" <<'PY'; then
+  if python3 -I - "$mnt" "$offset" "$payload" "$cow_offset" "$cow_payload" "$new_offset" "$new_payload" "$grow_payload" "$subvol_payload" <<'PY'; then
 import sys
 
 mnt = sys.argv[1]
 offset, payload = int(sys.argv[2]), sys.argv[3].encode()
 cow_offset, cow_payload = int(sys.argv[4]), sys.argv[5].encode()
 new_offset, new_payload, grow_payload = int(sys.argv[6]), sys.argv[7].encode(), sys.argv[8].encode()
+subvol_payload = sys.argv[9].encode()
 
 def pattern(size):
     return b"".join(i.to_bytes(8, "little") for i in range(size // 8))
@@ -222,6 +241,12 @@ for gone in ("compressed/lzo.txt", "moved-dir", "dir/one.txt"):
 with open(f"{mnt}/compressed/zlib.txt", "rb") as f:
     if not f.read().startswith(b"compressible line 00000000\n"):
         bad.append("compressed/zlib.txt changed")
+with open(f"{mnt}/subvol/inside.txt", "rb") as f:
+    if f.read() != subvol_payload:
+        bad.append("subvol/inside.txt is not the written payload")
+with open(f"{mnt}/snap/inside.txt", "rb") as f:
+    if f.read() != b"inside a subvolume":
+        bad.append("snap/inside.txt changed")
 for b in bad:
     print(f"kernel read: {b}", file=sys.stderr)
 sys.exit(1 if bad else 0)
