@@ -57,11 +57,11 @@ enum Cmd {
         img: ImgArg,
         path: String,
     },
-    /// Overwrite bytes of an existing file in place, from stdin.
+    /// Write bytes to an existing file from stdin, at OFFSET.
     ///
-    /// Only what rust-fs-btrfs can write: a `nodatacow` file of the default
-    /// subvolume, inside its current size, on unshared, uncompressed,
-    /// allocated extents. Anything else is refused with the reason.
+    /// A `nodatacow` file is overwritten in place where it has blocks;
+    /// any other write, or one growing the file, allocates copy-on-write.
+    /// A file in another subvolume is refused as read-only.
     Write {
         #[command(flatten)]
         img: ImgArg,
@@ -69,6 +69,12 @@ enum Cmd {
         /// Byte offset in the file to write at.
         #[arg(long, default_value_t = 0)]
         offset: u64,
+    },
+    /// Create an empty regular file in the default subvolume.
+    Create {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
     },
     /// Set the length of an existing regular file.
     ///
@@ -112,10 +118,11 @@ enum Cmd {
         drive: String,
         #[arg(long)]
         part: Option<usize>,
-        /// Accept writes rust-fs-btrfs makes: in-place overwrites of
-        /// `nodatacow` files, creating empty files and directories,
-        /// truncating, renaming and deleting a file or directory.
-        /// Growing other files is still refused.
+        /// Accept writes rust-fs-btrfs makes: overwrites and writes
+        /// that grow a file (copy-on-write for an ordinary file and in
+        /// place for `nodatacow` blocks), creating files and
+        /// directories, truncating, renaming and deleting. A file in
+        /// another subvolume is still refused as read-only.
         #[arg(long)]
         rw: bool,
     },
@@ -189,15 +196,24 @@ fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
     use std::io::Read;
     let mut data = Vec::new();
     std::io::stdin().read_to_end(&mut data)?;
-    let m = mount::Mount::open_rw(&img.image, img.part)
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
         .with_context(|| format!("opening {} for writing", img.image.display()))?;
     let target = m
         .resolve(path.as_bytes())
         .map_err(|e| anyhow!("lookup {path}: {e}"))?;
     let n = m
-        .write_in_place(&target, offset, &data)
+        .write(&target, offset, &data)
         .map_err(|e| anyhow!("write {path} at {offset}: {e}"))?;
     println!("wrote {n} bytes to {path} at {offset}");
+    Ok(())
+}
+
+fn cmd_create(img: &ImgArg, path: &str) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.create(path.as_bytes(), 0o644)
+        .map_err(|e| anyhow!("create {path}: {e}"))?;
+    println!("created {path}");
     Ok(())
 }
 
@@ -234,6 +250,7 @@ fn main() -> Result<()> {
         Cmd::Ls { img, path } => cmd_ls(&img, &path),
         Cmd::Cat { img, path } => cmd_cat(&img, &path),
         Cmd::Write { img, path, offset } => cmd_write(&img, &path, offset),
+        Cmd::Create { img, path } => cmd_create(&img, &path),
         Cmd::Truncate { img, path, size } => cmd_truncate(&img, &path, size),
         Cmd::Rename {
             img,

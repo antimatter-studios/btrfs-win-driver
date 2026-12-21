@@ -12,21 +12,24 @@
 //! flag is set, so the cache manager refuses writes before any callback
 //! sees them.
 //!
-//! **Writes with `--rw`: in-place overwrites, creating, truncating,
-//! renaming and deleting.** [`Mount::open_rw`] opens the volume with
-//! `Filesystem::mount_rw`. An overwrite is accepted exactly where
-//! rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file of the
-//! default subvolume, inside its current size, on unshared, uncompressed,
-//! allocated extents. [`Mount::create`] and [`Mount::mkdir`] add an empty
-//! regular file or directory to the default subvolume as one committed
-//! transaction, [`Mount::truncate`] shrinks or extends a file of the
-//! default subvolume, [`Mount::rename`] moves a file or directory name
-//! within the default subvolume, replacing an existing name only when
-//! asked to, and [`Mount::delete`] removes a file or an empty directory
-//! from it, releasing the file's data extents in the same transaction.
-//! Growing by writing past the end and writing an ordinary copy-on-write
-//! file are still refused. Each refusal is the reader's, passed on, so the
-//! driver never claims a write the format layer did not make.
+//! **Writes with `--rw`: overwrites, creating, writing, growing,
+//! truncating, renaming and deleting.** [`Mount::open_rw`] opens the
+//! volume with `Filesystem::mount_rw`. [`Mount::write_in_place`]
+//! overwrites a `nodatacow` file of the default subvolume inside its
+//! current size where rust-fs-btrfs accepts one, and [`Mount::write`]
+//! writes any regular file of the default subvolume, copy-on-write for
+//! an ordinary file and allocating for a `nodatacow` write that meets a
+//! hole or the end, growing the file to where the write stops.
+//! [`Mount::create`] and [`Mount::mkdir`] add an empty regular file or
+//! directory to the default subvolume as one committed transaction,
+//! [`Mount::truncate`] shrinks or extends a file of the default
+//! subvolume, [`Mount::rename`] moves a file or directory name within
+//! the default subvolume, replacing an existing name only when asked to,
+//! and [`Mount::delete`] removes a file or an empty directory from it,
+//! releasing the file's data extents in the same transaction. A file in
+//! another subvolume is still refused as read-only. Each refusal is the
+//! reader's, passed on, so the driver never claims a write the format
+//! layer did not make.
 //!
 //! **A refusal comes when the file is opened, not after the write.**
 //! Windows writes through its cache, so a refusal from the write callback
@@ -48,7 +51,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fs_btrfs::inode::{Inode, INODE_NODATACOW, INODE_NODATASUM};
+use fs_btrfs::inode::Inode;
 use fs_btrfs::subvol::{PathTarget, EMPTY_SUBVOL_DIR_OBJECTID};
 use fs_btrfs::Filesystem;
 use fs_core::{BlockDevice, BlockRead};
@@ -247,6 +250,33 @@ impl Mount {
         Ok(n)
     }
 
+    /// Write `data` at `offset` in the regular file `target` of the
+    /// default subvolume, and flush it to the device. A `nodatacow` file
+    /// whose range has blocks is overwritten in place; any other write,
+    /// including one that grows the file past its end or fills a hole,
+    /// allocates copy-on-write in one committed transaction. Everything
+    /// rust-fs-btrfs's write refuses is refused with its error; a file
+    /// inside another subvolume is refused as read-only, because that
+    /// tree's handle cannot write.
+    pub fn write(
+        &mut self,
+        target: &PathTarget,
+        offset: u64,
+        data: &[u8],
+    ) -> fs_btrfs::Result<usize> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if target.tree.is_some() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let n = self.fs.write(target.inode.ino, offset, data)?;
+        self.device
+            .flush()
+            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        Ok(n)
+    }
+
     /// Set the length of the regular file at `path` to `size`, flushing
     /// it to the device. Everything rust-fs-btrfs's truncate refuses is
     /// refused with its error; a file inside another subvolume is refused
@@ -274,12 +304,7 @@ impl Mount {
     /// only when `replace` is set. Everything rust-fs-btrfs's rename
     /// refuses is refused with its error; a name in another subvolume is
     /// refused as read-only, because that tree's handle cannot write.
-    pub fn rename(
-        &mut self,
-        old: &[u8],
-        new: &[u8],
-        replace: bool,
-    ) -> fs_btrfs::Result<()> {
+    pub fn rename(&mut self, old: &[u8], new: &[u8], replace: bool) -> fs_btrfs::Result<()> {
         if !self.is_writable() {
             return Err(fs_btrfs::Error::ReadOnly);
         }
@@ -374,30 +399,20 @@ impl Mount {
     /// Whether `inode` is offered for writing on this mount: the mount is
     /// writable and the inode belongs to the default subvolume's tree
     /// (`in_default_tree`), and either it is a directory (so new entries
-    /// can be created inside it) or it is a regular file the kernel marked
-    /// `nodatacow` and `nodatasum`. Read from the inode alone, so it can
-    /// mark every entry of a listing; the extent-level conditions are
-    /// [`Mount::can_write`]'s.
+    /// can be created inside it) or it is a regular file that is not
+    /// verity-protected. Read from the inode alone, so it can mark every
+    /// entry of a listing.
     pub fn offers_write(&self, in_default_tree: bool, inode: &Inode) -> bool {
-        const IN_PLACE: u64 = INODE_NODATACOW | INODE_NODATASUM;
-        self.is_writable()
-            && in_default_tree
-            && (inode.is_dir()
-                || (inode.is_regular_file() && inode.flags & IN_PLACE == IN_PLACE))
+        let writable_file =
+            inode.is_regular_file() && inode.flags & fs_btrfs::verity::INODE_RO_VERITY == 0;
+        self.is_writable() && in_default_tree && (inode.is_dir() || writable_file)
     }
 
-    /// Whether `target` can be written: [`Mount::offers_write`] for a
-    /// directory, and for a regular file also rust-fs-btrfs's
-    /// `can_write_in_place`, which refuses a file with a shared,
-    /// compressed, inline or unallocated extent.
+    /// Whether `target` can be written: [`Mount::offers_write`], since
+    /// copy-on-write writes handle any regular file of the default
+    /// subvolume and refuse a file in another subvolume.
     pub fn can_write(&self, target: &PathTarget) -> fs_btrfs::Result<bool> {
-        if !self.offers_write(target.tree.is_none(), &target.inode) {
-            return Ok(false);
-        }
-        if target.inode.is_dir() {
-            return Ok(true);
-        }
-        self.fs.can_write_in_place(target.inode.ino)
+        Ok(self.offers_write(target.tree.is_none(), &target.inode))
     }
 
     /// Split a `path` into the directory path and the last component.
@@ -450,11 +465,21 @@ impl Mount {
             return Err(fs_btrfs::Error::NotADirectory);
         }
         let made = if dir {
-            self.fs
-                .mkdir(parent.inode.ino, &name, mode, parent.inode.uid, parent.inode.gid)
+            self.fs.mkdir(
+                parent.inode.ino,
+                &name,
+                mode,
+                parent.inode.uid,
+                parent.inode.gid,
+            )
         } else {
-            self.fs
-                .create(parent.inode.ino, &name, mode, parent.inode.uid, parent.inode.gid)
+            self.fs.create(
+                parent.inode.ino,
+                &name,
+                mode,
+                parent.inode.uid,
+                parent.inode.gid,
+            )
         }?;
         self.device
             .flush()
@@ -653,11 +678,11 @@ mod winfsp_adapter {
     };
     // WideNameInfo is the trait that gives DirInfo its reset, set_name,
     // append_to_buffer and finalize_buffer.
+    use winfsp::constants::FspCleanupFlags;
     use winfsp::filesystem::{
         DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
         OpenFileInfo, VolumeInfo, WideNameInfo,
     };
-    use winfsp::constants::FspCleanupFlags;
     use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
     use winfsp::Result as FspResult;
     use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
@@ -739,8 +764,8 @@ mod winfsp_adapter {
     }
 
     /// A refused write as its NTSTATUS: a read-only volume or tree reads
-    /// as write-protected, a write the reader cannot make (copy-on-write
-    /// file, shared or compressed extent, past the end) as not supported.
+    /// as write-protected, a write the reader cannot make (shared or
+    /// compressed extent, or another refusal it names) as not supported.
     fn write_err_to_status(err: fs_btrfs::Error) -> NTSTATUS {
         use fs_btrfs::Error as E;
         match err {
@@ -892,8 +917,8 @@ mod winfsp_adapter {
             self.ensure_writable()?;
             let path = winpath_to_unix(file_name)?;
             // FILE_DIRECTORY_FILE in CreateOptions.
-            let dir = create_options & 0x1 != 0
-                || file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let dir =
+                create_options & 0x1 != 0 || file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             let mode = if dir { 0o755 } else { 0o644 };
             self.with_mount_mut(|m| {
                 if dir {
@@ -991,8 +1016,7 @@ mod winfsp_adapter {
                     }
                 }
                 dir_info.reset();
-                let writable = self
-                    .with_mount(|m| m.offers_write(*in_default_tree, inode));
+                let writable = self.with_mount(|m| m.offers_write(*in_default_tree, inode));
                 populate_file_info(inode, dir_info.file_info_mut(), writable);
                 if dir_info.set_name(name.as_str()).is_err() {
                     continue;
@@ -1013,7 +1037,7 @@ mod winfsp_adapter {
         }
 
         // -----------------------------------------------------------------
-        // Writes: an overwrite inside the file, creating entries,
+        // Writes: overwriting and growing a file, creating entries,
         // truncating, renaming and deleting. Overwriting-on-open stays
         // at the trait's default refusal, because the reader cannot make
         // it.
@@ -1035,11 +1059,9 @@ mod winfsp_adapter {
                 return Err(STATUS_FILE_IS_A_DIRECTORY.into());
             }
             self.ensure_offered(&target)?;
-            // Appending grows the file, which the reader cannot do.
-            if write_to_eof {
-                return Err(STATUS_NOT_SUPPORTED.into());
-            }
             let size = inode.size;
+            // Appending writes at the end of the file.
+            let offset = if write_to_eof { size } else { offset };
             let mut len = buffer.len() as u64;
             if constrained_io {
                 // Paging I/O never extends a file: clamp to its end, and
@@ -1049,15 +1071,11 @@ mod winfsp_adapter {
                     return Ok(0);
                 }
                 len = len.min(size - offset);
-            } else if offset.saturating_add(len) > size {
-                return Err(STATUS_NOT_SUPPORTED.into());
             }
             let n = self
-                .with_mount_mut(|m| {
-                    m.write_in_place(&target, offset, &buffer[..len as usize])
-                })
+                .with_mount_mut(|m| m.write(&target, offset, &buffer[..len as usize]))
                 .map_err(write_err_to_status)?;
-            populate_file_info(inode, file_info, true);
+            populate_file_info(&target.inode, file_info, true);
             Ok(n as u32)
         }
 

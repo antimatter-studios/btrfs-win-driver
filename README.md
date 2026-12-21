@@ -32,28 +32,31 @@ and tested against real filesystems. First release pending.
   Btrfs uses is verified by the reader.
 - The ranged-read path serves exactly the window Windows asks for, so a
   sequential read of a large file costs its size once.
-- **`--rw` overwrites `nodatacow` files in place, creates empty files
-  and directories, truncates, renames and deletes files and
-  directories**, and nothing else. A file the kernel marked `nodatacow`
-  (`chattr +C`, as VM images and database files often are) in the default
-  subvolume can have bytes inside its current size overwritten, through
-  the mount or with `btrfs write`. An empty file or directory can be
-  created in the default subvolume through the mount, a file of the
-  default subvolume can be truncated down or extended up through the mount
-  or with `btrfs truncate`, a name in the default subvolume can be moved
+- **`--rw` overwrites, writes, grows, creates, truncates, renames and
+  deletes files and directories in the default subvolume**, and nothing
+  else. A file the kernel marked `nodatacow` (`chattr +C`, as VM images
+  and database files often are) in the default subvolume can have bytes
+  inside its current size overwritten, through the mount or with
+  `btrfs write`. Any regular file of the default subvolume can be
+  written, including growing a new or existing file past its end, and an
+  ordinary copy-on-write file is overwritten by allocating new extents
+  rather than overwriting shared ones, through the mount or with
+  `btrfs write`. An empty file can be created with `btrfs create` or the
+  mount, and an empty directory through the mount, a file of the default
+  subvolume can be truncated down or extended up through the mount or
+  with `btrfs truncate`, a name in the default subvolume can be moved
   through the mount or with `btrfs rename` (replacing an existing name
   with `--replace`), and a file or empty directory in the default
   subvolume can be deleted through the mount or with `btrfs delete`,
-  releasing the file's data extents as `btrfs check` confirms. Every
-  other file carries the read-only attribute, and opening it for writing
-  is refused at the open, not later by Windows' lazy writer.
+  releasing the file's data extents as `btrfs check` confirms. A file in
+  another subvolume carries the read-only attribute, and opening it for
+  writing is refused at the open, not later by Windows' lazy writer.
 
 Not yet:
 
-- **Any other write.** Growing an ordinary file by writing past its end,
-  and writing an ordinary copy-on-write file, a file in another
-  subvolume or one a snapshot shares, are all refused.
-  Timestamps are not updated by an in-place write.
+- **Writes outside the default subvolume.** Writing a file in another
+  subvolume or one a snapshot shares is refused as read-only.
+  Timestamps are not updated by a write.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` come from the
   skeleton, which recognises a filesystem by its first 4 KiB. Btrfs's magic is
   64 KiB in, so a plugged-in Btrfs disk is not recognised; mount it by hand.
@@ -68,7 +71,8 @@ Not yet:
 btrfs info  <image> [--part N]           # label, UUID, sizes, checksum, devices
 btrfs ls    <image> [path] [--part N]    # one directory, crossing into subvolumes
 btrfs cat   <image> <path> [--part N]    # a regular file's bytes, to stdout
-btrfs write <image> <path> [--offset N] [--part N] < bytes   # overwrite in place
+btrfs write <image> <path> [--offset N] [--part N] < bytes   # write, grow or COW
+btrfs create <image> <path> [--part N]   # create an empty regular file
 btrfs truncate <image> <path> <size> [--part N]   # shorten or extend
 btrfs rename <image> <from> <to> [--replace] [--part N]   # rename
 btrfs delete <image> <path> [--part N]    # delete a file or empty dir
@@ -77,9 +81,9 @@ btrfs mount <image> --drive X: [--part N] [--rw]
 
 `mount` needs Windows with WinFsp installed and a build with
 `--features mount`. It blocks until Ctrl-C, which unmounts. With `--rw` the
-volume is writable only as far as the in-place overwrite reaches; without it,
-nothing is written. `write` makes the same overwrite from the command line,
-and says why when it refuses. `<image>` may be a
+volume is writable only in the default subvolume; without it, nothing is
+written. `write` makes the same write or grow from the command line, and
+says why when it refuses. `<image>` may be a
 raw device: `\\.\PhysicalDrive2`, `\\.\X:` and `\\?\STORAGE#Disk#...` are read
 with sector-aligned I/O, so 4Kn drives work.
 
