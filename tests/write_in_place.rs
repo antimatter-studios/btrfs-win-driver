@@ -177,3 +177,48 @@ fn a_read_only_mount_offers_nothing_and_refuses_every_write() {
         "a read-only mount gave {r:?}"
     );
 }
+
+/// On a `--rw` mount a directory of the default subvolume is offered for
+/// writing, so Windows does not mark it read-only and refuse new entries.
+#[test]
+fn a_rw_mount_offers_a_directory_for_creating_entries() {
+    let scratch = Scratch::new("offers-dir");
+    let m = scratch.open_rw();
+    let root = m.resolve(b"/").expect("resolve /");
+    assert!(
+        m.offers_write(true, &root.inode),
+        "a --rw mount marked the root directory read-only"
+    );
+    assert!(m.can_write(&root).expect("can_write on the root directory"));
+}
+
+/// Creating an empty file and an empty directory on a `--rw` mount lands
+/// in the image: both are listed after a fresh read-only mount, the file
+/// reads as zero bytes and the directory is empty.
+#[test]
+fn a_rw_mount_creates_an_empty_file_and_directory() {
+    let scratch = Scratch::new("create");
+    {
+        let mut m = scratch.open_rw();
+        m.create(b"/created.txt", 0o644).expect("create file");
+        m.mkdir(b"/created-dir", 0o755).expect("mkdir");
+    }
+    let m = Mount::open(scratch.path(), None).expect("reopen read-only");
+    assert_eq!(
+        m.read_path("/created.txt").expect("read created file"),
+        Vec::<u8>::new()
+    );
+    let root = m.children(b"/").expect("list /");
+    for name in ["created.txt", "created-dir"] {
+        assert!(
+            root.iter().any(|c| c.name == name.as_bytes()),
+            "{name} is not listed after the write"
+        );
+    }
+    let dir = m.resolve(b"/created-dir").expect("resolve created-dir");
+    assert!(dir.inode.is_dir(), "created-dir is not a directory");
+    assert!(
+        m.children(b"/created-dir").expect("list created-dir").is_empty(),
+        "created-dir is not empty"
+    );
+}
