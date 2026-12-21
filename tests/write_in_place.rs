@@ -120,26 +120,60 @@ fn a_write_that_would_grow_the_file_is_refused_and_writes_nothing() {
     );
 }
 
-/// An ordinary copy-on-write file is neither offered nor written: an
-/// in-place write there would leave the checksum and extent trees
-/// describing data that is no longer on disk.
+/// An ordinary copy-on-write file is offered for writing and is written
+/// copy-on-write: its bytes outside the write stay as they were, and a
+/// fresh read-only mount sees the new bytes.
 #[test]
-fn a_copy_on_write_file_is_not_offered_and_is_refused() {
+fn a_copy_on_write_file_is_offered_and_overwritten() {
     let scratch = Scratch::new("cow");
+    let data = b"overwritten";
+    let mut want = pattern(3 * 1024 * 1024);
     {
-        let m = scratch.open_rw();
+        let mut m = scratch.open_rw();
         let target = m.resolve(b"/pattern.bin").expect("resolve");
-        assert!(!m.offers_write(true, &target.inode));
-        assert!(!m.can_write(&target).expect("can_write"));
-        let r = m.write_in_place(&target, 0, b"overwritten");
-        assert!(
-            matches!(r, Err(Error::UnsupportedFeature(_))),
-            "a copy-on-write file gave {r:?}"
-        );
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write"));
+        let n = m.write(&target, 0, data).expect("write copy-on-write file");
+        assert_eq!(n, data.len());
+        want[..data.len()].copy_from_slice(data);
     }
     assert!(
-        scratch.reread("/pattern.bin") == pattern(3 * 1024 * 1024),
-        "the refused write changed pattern.bin"
+        scratch.reread("/pattern.bin") == want,
+        "the copy-on-write write did not land in pattern.bin"
+    );
+}
+
+/// A new file is written and grown to a new size on a `--rw` mount, and a
+/// fresh read-only mount reads back exactly the bytes written, with zeros
+/// in the hole between them.
+#[test]
+fn a_rw_mount_writes_and_grows_a_new_file() {
+    let scratch = Scratch::new("write-new");
+    let first = b"hello new file";
+    let last = b"grown";
+    {
+        let mut m = scratch.open_rw();
+        m.create(b"/written.txt", 0o644).expect("create written.txt");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write"));
+        m.write(&target, 0, first).expect("write new file");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        m.write(&target, 4096, last).expect("grow new file");
+        let target = m.resolve(b"/written.txt").expect("resolve");
+        assert_eq!(
+            target.inode.size,
+            4096 + last.len() as u64,
+            "the file did not grow to the write's end"
+        );
+    }
+    let mut want = first.to_vec();
+    want.resize(4096, 0);
+    want.extend_from_slice(last);
+    assert_eq!(
+        scratch.reread("/written.txt"),
+        want,
+        "a fresh read-only mount did not read the written and grown file back"
     );
 }
 

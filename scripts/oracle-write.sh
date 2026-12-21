@@ -9,10 +9,11 @@
 # (scripts/build-fixtures.sh's), BINARY's `write` subcommand
 #
 #   1. overwrites 46 bytes of /nocow/data.bin across a page boundary;
-#   2. is refused for /pattern.bin, an ordinary copy-on-write file;
-#   3. is refused for a write running past the end of /nocow/data.bin;
-#   4. truncates /nocow/data.bin down to 8192 bytes and extends it to
-#      16384;
+#   2. overwrites /pattern.bin, an ordinary copy-on-write file, on the
+#      same bytes it had, allocating new extents;
+#   3. creates /grown.txt, writes it and grows it past its end;
+#   4. truncates /nocow/data.bin down to 8192 bytes, extends it to
+#      16384 and writes past its end;
 #   5. renames /small.txt to /renamed.txt, /dir to /moved-dir, and
 #      replaces /empty.txt with /renamed.txt;
 #   6. deletes /compressed/lzo.txt, /moved-dir/nested/deep/leaf.txt,
@@ -23,9 +24,11 @@
 # and then `btrfs check` must find nothing wrong with the image, and the
 # Linux kernel must mount it and read /nocow/data.bin as the fixture's
 # first 8192 bytes with exactly those 46 bytes replaced followed by 8192
-# zeros, /pattern.bin unchanged, /small.txt, /dir, /renamed.txt and
-# /compressed/lzo.txt gone, /compressed/zlib.txt still decodes, /empty.txt
-# is "hello btrfs", and /moved-dir and its contents are gone.
+# zeros and the grown tail, /pattern.bin as the pattern with exactly the
+# copy-on-write bytes replaced, /grown.txt as the bytes written with
+# zeros in between, /small.txt, /dir, /renamed.txt and
+# /compressed/lzo.txt gone, /compressed/zlib.txt still decodes,
+# /empty.txt is "hello btrfs", and /moved-dir and its contents are gone.
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -60,6 +63,11 @@ cp "$image" "$copy"
 payload='written by the driver, read back by the kernel'
 offset=4090
 nocow_size=$((1024 * 1024))
+cow_payload='overwritten on a copy-on-write file'
+cow_offset=4090
+new_payload='a new file written by the driver'
+new_offset=100
+grow_payload='grown past its end'
 
 # --- the writes, through the driver --------------------------------------
 
@@ -69,16 +77,28 @@ else
   fail "the driver did not overwrite /nocow/data.bin: $(cat "$work/err")"
 fi
 
-if printf 'x' | "$bin" write "$copy" /pattern.bin --offset 0 >/dev/null 2>"$work/err"; then
-  fail "the driver wrote /pattern.bin, a copy-on-write file"
+if printf '%s' "$cow_payload" | "$bin" write "$copy" /pattern.bin --offset "$cow_offset" >/dev/null 2>"$work/err"; then
+  ok "the driver overwrote /pattern.bin copy-on-write at $cow_offset"
 else
-  ok "the driver refused /pattern.bin: $(tail -1 "$work/err")"
+  fail "the driver did not overwrite /pattern.bin: $(cat "$work/err")"
 fi
 
-if printf '0123456789abcdefghij' | "$bin" write "$copy" /nocow/data.bin --offset $((nocow_size - 10)) >/dev/null 2>"$work/err"; then
-  fail "the driver wrote past the end of /nocow/data.bin"
+if "$bin" create "$copy" /grown.txt >/dev/null 2>"$work/err"; then
+  ok "the driver created /grown.txt"
 else
-  ok "the driver refused a write past the end: $(tail -1 "$work/err")"
+  fail "the driver did not create /grown.txt: $(cat "$work/err")"
+fi
+
+if printf '%s' "$new_payload" | "$bin" write "$copy" /grown.txt --offset 0 >/dev/null 2>"$work/err"; then
+  ok "the driver wrote the new file /grown.txt"
+else
+  fail "the driver did not write /grown.txt: $(cat "$work/err")"
+fi
+
+if printf '%s' "$grow_payload" | "$bin" write "$copy" /grown.txt --offset "$new_offset" >/dev/null 2>"$work/err"; then
+  ok "the driver grew /grown.txt past its end"
+else
+  fail "the driver did not grow /grown.txt: $(cat "$work/err")"
 fi
 
 if "$bin" truncate "$copy" /nocow/data.bin 8192 >/dev/null 2>"$work/err"; then
@@ -91,6 +111,12 @@ if "$bin" truncate "$copy" /nocow/data.bin 16384 >/dev/null 2>"$work/err"; then
   ok "the driver extended /nocow/data.bin to 16384 bytes"
 else
   fail "the driver did not extend /nocow/data.bin: $(cat "$work/err")"
+fi
+
+if printf '%s' "$grow_payload" | "$bin" write "$copy" /nocow/data.bin --offset 16384 >/dev/null 2>"$work/err"; then
+  ok "the driver grew /nocow/data.bin past 16384 bytes"
+else
+  fail "the driver did not grow /nocow/data.bin: $(cat "$work/err")"
 fi
 
 if "$bin" rename "$copy" /small.txt /renamed.txt >/dev/null 2>"$work/err"; then
@@ -147,10 +173,13 @@ else
 fi
 
 if mount -o loop,ro "$copy" "$mnt"; then
-  if python3 -I - "$mnt" "$offset" "$payload" <<'PY'; then
+  if python3 -I - "$mnt" "$offset" "$payload" "$cow_offset" "$cow_payload" "$new_offset" "$new_payload" "$grow_payload" <<'PY'; then
 import sys
 
-mnt, offset, payload = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+mnt = sys.argv[1]
+offset, payload = int(sys.argv[2]), sys.argv[3].encode()
+cow_offset, cow_payload = int(sys.argv[4]), sys.argv[5].encode()
+new_offset, new_payload, grow_payload = int(sys.argv[6]), sys.argv[7].encode(), sys.argv[8].encode()
 
 def pattern(size):
     return b"".join(i.to_bytes(8, "little") for i in range(size // 8))
@@ -158,15 +187,28 @@ def pattern(size):
 want = bytearray(pattern(8192))
 want[offset:offset + len(payload)] = payload
 want.extend(bytes(8192))
+want.extend(grow_payload)
 bad = []
 with open(f"{mnt}/nocow/data.bin", "rb") as f:
     got = f.read()
 if got != want:
     first = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), None)
     bad.append(f"nocow/data.bin: {len(got)} bytes, first difference at {first}")
+want = bytearray(pattern(3 * 1024 * 1024))
+want[cow_offset:cow_offset + len(cow_payload)] = cow_payload
 with open(f"{mnt}/pattern.bin", "rb") as f:
-    if f.read() != pattern(3 * 1024 * 1024):
-        bad.append("pattern.bin changed")
+    got = f.read()
+if got != want:
+    first = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), None)
+    bad.append(f"pattern.bin: {len(got)} bytes, first difference at {first}")
+want = bytearray(new_payload)
+want.extend(bytes(new_offset - len(new_payload)))
+want.extend(grow_payload)
+with open(f"{mnt}/grown.txt", "rb") as f:
+    got = f.read()
+if got != want:
+    first = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), None)
+    bad.append(f"grown.txt: {len(got)} bytes, first difference at {first}")
 import os
 for old in ("small.txt", "dir", "renamed.txt"):
     if os.path.lexists(f"{mnt}/{old}"):
