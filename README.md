@@ -33,23 +33,25 @@ and tested against real filesystems. First release pending.
 - The ranged-read path serves exactly the window Windows asks for, so a
   sequential read of a large file costs its size once.
 - **`--rw` overwrites `nodatacow` files in place, creates empty files
-  and directories, truncates and renames files and directories**, and
-  nothing else. A file the kernel marked `nodatacow` (`chattr +C`, as VM
-  images and database files often are) in the default subvolume can have
-  bytes inside its current size overwritten, through the mount or with
-  `btrfs write`. An empty file or directory can be created in the default
-  subvolume through the mount, a file of the default subvolume can be
-  truncated down or extended up through the mount or with `btrfs
-  truncate`, and a name in the default subvolume can be moved through the
-  mount or with `btrfs rename` (replacing an existing name with
-  `--replace`). Every other file carries the read-only attribute, and
-  opening it for writing is refused at the open, not later by Windows'
-  lazy writer.
+  and directories, truncates, renames and deletes files and
+  directories**, and nothing else. A file the kernel marked `nodatacow`
+  (`chattr +C`, as VM images and database files often are) in the default
+  subvolume can have bytes inside its current size overwritten, through
+  the mount or with `btrfs write`. An empty file or directory can be
+  created in the default subvolume through the mount, a file of the
+  default subvolume can be truncated down or extended up through the mount
+  or with `btrfs truncate`, a name in the default subvolume can be moved
+  through the mount or with `btrfs rename` (replacing an existing name
+  with `--replace`), and a file or empty directory in the default
+  subvolume can be deleted through the mount or with `btrfs delete`,
+  releasing the file's data extents as `btrfs check` confirms. Every
+  other file carries the read-only attribute, and opening it for writing
+  is refused at the open, not later by Windows' lazy writer.
 
 Not yet:
 
 - **Any other write.** Growing an ordinary file by writing past its end,
-  deleting, and writing an ordinary copy-on-write file, a file in another
+  and writing an ordinary copy-on-write file, a file in another
   subvolume or one a snapshot shares, are all refused.
   Timestamps are not updated by an in-place write.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` come from the
@@ -69,6 +71,7 @@ btrfs cat   <image> <path> [--part N]    # a regular file's bytes, to stdout
 btrfs write <image> <path> [--offset N] [--part N] < bytes   # overwrite in place
 btrfs truncate <image> <path> <size> [--part N]   # shorten or extend
 btrfs rename <image> <from> <to> [--replace] [--part N]   # rename
+btrfs delete <image> <path> [--part N]    # delete a file or empty dir
 btrfs mount <image> --drive X: [--part N] [--rw]
 ```
 
@@ -110,7 +113,7 @@ Three layers, all in CI:
 |---|---|---|
 | unit and text checks | `cargo test` | the code, and the workflows read as text |
 | the read paths | `cargo test --features fixtures` | a Btrfs image `mkfs.btrfs` made and the Linux kernel populated |
-| the in-place write | `scripts/oracle-write.sh` | that image after the driver's writes: `btrfs check`, and the kernel reading the file back |
+| the writes | `scripts/oracle-write.sh` | that image after the driver's writes: `btrfs check`, and the kernel reading the file back |
 | the mount | `test-matrix.json` through fs-windows-test-harness | that image, mounted through WinFsp on a Windows runner, read-only and with `--rw` |
 
 The image is built by `scripts/build-fixtures.sh` (Linux, root, btrfs-progs):

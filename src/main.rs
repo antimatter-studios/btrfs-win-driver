@@ -92,6 +92,12 @@ enum Cmd {
         #[arg(long)]
         replace: bool,
     },
+    /// Delete a file or an empty directory from the default subvolume.
+    Delete {
+        #[command(flatten)]
+        img: ImgArg,
+        path: String,
+    },
     /// Foreground auto-mount watcher (development).
     Watch,
     /// SCM service variant -- started by `sc start BtrfsWatcher`.
@@ -108,8 +114,8 @@ enum Cmd {
         part: Option<usize>,
         /// Accept writes rust-fs-btrfs makes: in-place overwrites of
         /// `nodatacow` files, creating empty files and directories,
-        /// truncating and renaming a file or directory. Growing other
-        /// files and deleting are still refused.
+        /// truncating, renaming and deleting a file or directory.
+        /// Growing other files is still refused.
         #[arg(long)]
         rw: bool,
     },
@@ -213,6 +219,15 @@ fn cmd_rename(img: &ImgArg, from: &str, to: &str, replace: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_delete(img: &ImgArg, path: &str) -> Result<()> {
+    let mut m = mount::Mount::open_rw(&img.image, img.part)
+        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    m.delete(path.as_bytes())
+        .map_err(|e| anyhow!("delete {path}: {e}"))?;
+    println!("deleted {path}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Info(a) => cmd_info(&a),
@@ -226,6 +241,7 @@ fn main() -> Result<()> {
             to,
             replace,
         } => cmd_rename(&img, &from, &to, replace),
+        Cmd::Delete { img, path } => cmd_delete(&img, &path),
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),

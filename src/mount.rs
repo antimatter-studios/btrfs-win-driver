@@ -12,20 +12,21 @@
 //! flag is set, so the cache manager refuses writes before any callback
 //! sees them.
 //!
-//! **Writes with `--rw`: in-place overwrites, creating empty files and
-//! directories, truncating and renaming.** [`Mount::open_rw`] opens the
-//! volume with `Filesystem::mount_rw`. An overwrite is accepted exactly
-//! where rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file
-//! of the default subvolume, inside its current size, on unshared,
-//! uncompressed, allocated extents. [`Mount::create`] and [`Mount::mkdir`]
-//! add an empty regular file or directory to the default subvolume as one
-//! committed transaction, [`Mount::truncate`] shrinks or extends a file of
-//! the default subvolume, and [`Mount::rename`] moves a file or directory
-//! name within the default subvolume, replacing an existing name only
-//! when asked to. Growing by writing past the end, deleting and writing
-//! an ordinary copy-on-write file are still refused. Each refusal is the
-//! reader's, passed on, so the driver never claims a write the format
-//! layer did not make.
+//! **Writes with `--rw`: in-place overwrites, creating, truncating,
+//! renaming and deleting.** [`Mount::open_rw`] opens the volume with
+//! `Filesystem::mount_rw`. An overwrite is accepted exactly where
+//! rust-fs-btrfs accepts one: existing bytes in a `nodatacow` file of the
+//! default subvolume, inside its current size, on unshared, uncompressed,
+//! allocated extents. [`Mount::create`] and [`Mount::mkdir`] add an empty
+//! regular file or directory to the default subvolume as one committed
+//! transaction, [`Mount::truncate`] shrinks or extends a file of the
+//! default subvolume, [`Mount::rename`] moves a file or directory name
+//! within the default subvolume, replacing an existing name only when
+//! asked to, and [`Mount::delete`] removes a file or an empty directory
+//! from it, releasing the file's data extents in the same transaction.
+//! Growing by writing past the end and writing an ordinary copy-on-write
+//! file are still refused. Each refusal is the reader's, passed on, so the
+//! driver never claims a write the format layer did not make.
 //!
 //! **A refusal comes when the file is opened, not after the write.**
 //! Windows writes through its cache, so a refusal from the write callback
@@ -318,6 +319,58 @@ impl Mount {
         Ok(())
     }
 
+    /// Check that `path` can be deleted from the default subvolume: the
+    /// mount is writable, both the name and its parent are in the default
+    /// subvolume, the parent is a directory, and an empty directory or a
+    /// file other than a directory is named. Everything rust-fs-btrfs's
+    /// unlink or rmdir refuses beyond that is refused by [`Mount::delete`].
+    pub fn check_delete(&self, path: &[u8]) -> fs_btrfs::Result<()> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let (parent_path, _) = Self::parent_name(path)?;
+        let parent = self.fs.resolve_path_bytes(&parent_path)?;
+        if parent.tree.is_some() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if !parent.inode.is_dir() {
+            return Err(fs_btrfs::Error::NotADirectory);
+        }
+        let target = self.fs.resolve_path_bytes(path)?;
+        if target.tree.is_some() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if target.inode.is_dir() && !self.children(path)?.is_empty() {
+            return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                "directory {:?} is not empty",
+                String::from_utf8_lossy(path)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Delete the file or empty directory at `path` from the default
+    /// subvolume, flushing it to the device. A file's last name takes its
+    /// data extents, back references and checksums with it in the same
+    /// committed transaction. Everything rust-fs-btrfs's unlink or rmdir
+    /// refuses is refused with its error; a name in another subvolume is
+    /// refused as read-only, because that tree's handle cannot write.
+    pub fn delete(&mut self, path: &[u8]) -> fs_btrfs::Result<()> {
+        self.check_delete(path)?;
+        let (parent_path, name) = Self::parent_name(path)?;
+        let parent = self.fs.resolve_path_bytes(&parent_path)?;
+        let target = self.fs.resolve_path_bytes(path)?;
+        if target.inode.is_dir() {
+            self.fs.rmdir(parent.inode.ino, &name)?;
+        } else {
+            self.fs.unlink(parent.inode.ino, &name)?;
+        }
+        self.device
+            .flush()
+            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        Ok(())
+    }
+
     /// Whether `inode` is offered for writing on this mount: the mount is
     /// writable and the inode belongs to the default subvolume's tree
     /// (`in_default_tree`), and either it is a directory (so new entries
@@ -595,8 +648,8 @@ mod winfsp_adapter {
         STATUS_OBJECT_PATH_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_DATA,
+        DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_DATA,
     };
     // WideNameInfo is the trait that gives DirInfo its reset, set_name,
     // append_to_buffer and finalize_buffer.
@@ -604,6 +657,7 @@ mod winfsp_adapter {
         DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
         OpenFileInfo, VolumeInfo, WideNameInfo,
     };
+    use winfsp::constants::FspCleanupFlags;
     use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
     use winfsp::Result as FspResult;
     use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
@@ -806,6 +860,12 @@ mod winfsp_adapter {
                     return Err(STATUS_ACCESS_DENIED.into());
                 }
             }
+            if granted_access & DELETE.0 != 0 {
+                self.ensure_writable()?;
+                if target.tree.is_some() {
+                    return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+                }
+            }
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
             Ok(BtrfsFileContext {
                 path: Mutex::new(path),
@@ -954,9 +1014,9 @@ mod winfsp_adapter {
 
         // -----------------------------------------------------------------
         // Writes: an overwrite inside the file, creating entries,
-        // truncating and renaming. Overwriting-on-open and deleting stay
+        // truncating, renaming and deleting. Overwriting-on-open stays
         // at the trait's default refusal, because the reader cannot make
-        // them.
+        // it.
         // -----------------------------------------------------------------
 
         fn write(
@@ -1017,6 +1077,30 @@ mod winfsp_adapter {
             *context.lock_path() = new_path;
             *context.lock_target() = target;
             Ok(())
+        }
+
+        fn set_delete(
+            &self,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
+            delete_file: bool,
+        ) -> FspResult<()> {
+            self.ensure_writable()?;
+            if delete_file {
+                let path = context.lock_path().clone();
+                self.with_mount(|m| m.check_delete(&path))
+                    .map_err(write_err_to_status)?;
+            }
+            Ok(())
+        }
+
+        fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+            if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+                let path = context.lock_path().clone();
+                // Cleanup cannot report failure; set_delete already
+                // checked everything it could refuse.
+                let _ = self.with_mount_mut(|m| m.delete(&path));
+            }
         }
 
         fn set_file_size(
