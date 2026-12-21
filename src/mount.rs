@@ -742,7 +742,7 @@ mod winfsp_adapter {
             let path = winpath_to_unix(file_name)?;
             // FILE_DIRECTORY_FILE in CreateOptions.
             let dir = create_options & 0x1 != 0
-                || file_attributes.0 & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                || file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             let mode = if dir { 0o755 } else { 0o644 };
             self.with_mount_mut(|m| {
                 if dir {
