@@ -12,6 +12,7 @@ mod common;
 
 use btrfs_win_driver::mount::Mount;
 use common::{fixture, mount};
+use fs_btrfs::Error;
 
 fn names(m: &Mount, path: &str) -> Vec<String> {
     let mut v: Vec<String> = m
@@ -44,7 +45,11 @@ fn the_root_lists_every_entry_and_nothing_else() {
         "dangling-link",
         "dir",
         "empty.txt",
+        "escaping-link",
+        "link-to-dir",
+        "link-to-nocow",
         "link-to-small",
+        "link-to-subvol",
         "manyentries",
         "naïve-café.txt",
         "nocow",
@@ -178,18 +183,59 @@ fn subvolumes_and_snapshots_are_crossed() {
     }
 }
 
-/// A symlink is listed as one, and is not readable as file content.
+/// A symlink is still listed as a symlink, and opens as what it names:
+/// a regular file reads its target's bytes, a directory lists and walks
+/// through its target, and a target in another subvolume is reached as a
+/// path crossing would reach it.
 #[test]
-fn symlinks_are_listed_but_not_read_as_files() {
+fn symlinks_are_listed_and_followed() {
     let m = mount();
     let root = m.children(b"/").expect("list /");
-    for name in ["link-to-small", "dangling-link"] {
+    for name in [
+        "link-to-small",
+        "dangling-link",
+        "link-to-dir",
+        "link-to-subvol",
+        "link-to-nocow",
+        "escaping-link",
+    ] {
         let c = root
             .iter()
             .find(|c| c.name == name.as_bytes())
             .unwrap_or_else(|| panic!("{name} is not listed"));
         assert!(c.inode.is_symlink(), "{name} is a symlink");
-        assert!(m.read_path(&format!("/{name}")).is_err());
+    }
+
+    let target = m.resolve(b"/link-to-small").expect("resolve link-to-small");
+    assert!(target.inode.is_regular_file());
+    assert_eq!(m.read_path("/link-to-small").expect("read"), b"hello btrfs");
+    let mut buf = [0u8; 5];
+    let n = m.read_at(&target, 0, &mut buf).expect("read_at target");
+    assert_eq!(&buf[..n], b"hello");
+
+    assert_eq!(names(&m, "/link-to-dir"), vec!["nested", "one.txt"]);
+    assert_eq!(
+        m.read_path("/link-to-dir/nested/deep/leaf.txt").expect("read through dir link"),
+        b"level three"
+    );
+    assert_eq!(
+        m.read_path("/link-to-subvol").expect("read link into subvolume"),
+        b"inside a subvolume"
+    );
+    assert!(
+        m.read_path("/link-to-nocow").expect("read link to nodatacow").starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        "link-to-nocow reads the nodatacow pattern"
+    );
+
+    for bad in ["/dangling-link", "/escaping-link"] {
+        assert!(
+            matches!(m.resolve(bad.as_bytes()), Err(Error::NotFound)),
+            "{bad} must resolve as not found"
+        );
+        assert!(
+            matches!(m.read_path(bad), Err(Error::NotFound)),
+            "{bad} must read as not found"
+        );
     }
 }
 

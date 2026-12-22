@@ -549,11 +549,77 @@ impl Mount {
         Ok(made)
     }
 
-    /// Resolve a `/`-separated path, crossing into subvolumes. The
-    /// returned target names the tree its inode belongs to; read it
-    /// through `target.fs(&mount.fs)`.
+    /// Resolve a `/`-separated path, following each symlink it meets
+    /// and crossing into subvolumes as the reader's path does. An
+    /// absolute link target starts again at the volume root, a relative
+    /// one beside the link, and a target that climbs above the root or
+    /// dangles is not found rather than clamped to another file. More
+    /// than 40 links in one path is refused as a loop. The returned
+    /// target names the tree its inode belongs to; read it through
+    /// `target.fs(&mount.fs)`.
     pub fn resolve(&self, path: &[u8]) -> fs_btrfs::Result<PathTarget> {
-        self.fs.resolve_path_bytes(path)
+        use std::collections::VecDeque;
+        // The directories already resolved, component by component, and the
+        // components still to walk. `..` pops a directory and may not pop
+        // past the root, so a link target cannot escape the volume.
+        const MAX_SYMLINKS: usize = 40;
+        let mut current: Vec<Vec<u8>> = Vec::new();
+        let mut pending: VecDeque<Vec<u8>> = path
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty() && *c != b".")
+            .map(|c| c.to_vec())
+            .collect();
+        let mut followed = 0usize;
+        while let Some(component) = pending.pop_front() {
+            if component == b".." {
+                if current.pop().is_none() {
+                    return Err(fs_btrfs::Error::NotFound);
+                }
+                continue;
+            }
+            if component.contains(&0) {
+                return Err(fs_btrfs::Error::NotFound);
+            }
+            let mut candidate = Vec::new();
+            for part in current.iter().chain(std::iter::once(&component)) {
+                candidate.push(b'/');
+                candidate.extend_from_slice(part);
+            }
+            let target = self.fs.resolve_path_bytes(&candidate)?;
+            if !target.inode.is_symlink() {
+                current.push(component);
+                continue;
+            }
+            followed += 1;
+            if followed > MAX_SYMLINKS {
+                return Err(fs_btrfs::Error::UnsupportedFeature(
+                    "too many levels of symbolic links".to_string(),
+                ));
+            }
+            let link = target.fs(&self.fs).read_link(target.inode.ino)?;
+            if link.is_empty() || link.contains(&0) {
+                return Err(fs_btrfs::Error::NotFound);
+            }
+            if link.starts_with(b"/") {
+                current.clear();
+            }
+            for part in link
+                .split(|&b| b == b'/')
+                .filter(|c| !c.is_empty() && *c != b".")
+                .rev()
+            {
+                pending.push_front(part.to_vec());
+            }
+        }
+        let mut logical = Vec::new();
+        for part in &current {
+            logical.push(b'/');
+            logical.extend_from_slice(part);
+        }
+        if logical.is_empty() {
+            logical.push(b'/');
+        }
+        self.fs.resolve_path_bytes(&logical)
     }
 
     /// The entries of the directory at `path`, `.` and `..` excluded,
@@ -755,7 +821,8 @@ mod winfsp_adapter {
     use super::Mount;
 
     /// IO_REPARSE_TAG_SYMLINK. Symlinks are surfaced as reparse points so
-    /// Explorer shows them as links; following one is not implemented.
+    /// Explorer shows them as links; [`Mount::resolve`] follows them in the
+    /// driver, so opening or reading through one reaches its target.
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
     use winfsp_fs_skeleton::translate::unix_to_filetime;

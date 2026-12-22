@@ -33,12 +33,12 @@
         {
           "op": "verify-ls",
           "path": "/",
-          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow'"
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow'"
         },
         {
           "op": "verify-ls",
           "path": "/",
-          "expect_args": "'--expect-count' '12'"
+          "expect_args": "'--expect-count' '16'"
         }
       ]
     },
@@ -243,8 +243,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow",
-          "expect_count": "14",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
+          "expect_count": "18",
           "drive": "Z"
         }
       ]
@@ -536,8 +536,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow,new.txt",
-          "expect_count": "15",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,new.txt",
+          "expect_count": "19",
           "drive": "Z"
         }
       ]
@@ -566,8 +566,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
-          "expect_count": "14",
+          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
+          "expect_count": "18",
           "drive": "Z"
         },
         {
@@ -622,8 +622,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,naïve-café.txt,compressed,subvol,snap,nocow",
-          "expect_count": "14",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
+          "expect_count": "18",
           "drive": "Z"
         }
       ]
@@ -662,6 +662,77 @@
         {
           "op": "win-cat-via-mount",
           "path": "/snap/inside.txt",
+          "expect_content": "__none__",
+          "expect_size": "18",
+          "expect_sha256": "c9dad3d81682bcee14ce5d87d946c9d9d343be239e0e1fe0c2f40065cf7588ff",
+          "drive": "Z"
+        }
+      ]
+    },
+    "win-mount-cat-link-to-small": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "A file symlink opened through the WinFsp mount resolves to its target and reads the target's bytes.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/link-to-small",
+          "expect_content": "__none__",
+          "expect_size": "11",
+          "expect_sha256": "1b631232c4e7ee78cbbe11b8cdafc4e230e32fed112dc4e4bb56502ec9526031",
+          "drive": "Z"
+        }
+      ]
+    },
+    "win-mount-ls-link-to-dir": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "A directory symlink listed through the WinFsp mount reaches the target directory.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/link-to-dir",
+          "expect_names_csv": ".,..,nested,one.txt",
+          "expect_count": "4",
+          "drive": "Z"
+        }
+      ]
+    },
+    "win-mount-cat-link-to-subvol": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "A symlink into a subvolume opened through the WinFsp mount resolves as crossing into it does.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/link-to-subvol",
           "expect_content": "__none__",
           "expect_size": "18",
           "expect_sha256": "c9dad3d81682bcee14ce5d87d946c9d9d343be239e0e1fe0c2f40065cf7588ff",
