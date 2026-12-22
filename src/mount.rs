@@ -265,21 +265,26 @@ impl Mount {
                  rust-fs-btrfs cannot write a pool with missing members"
             );
         }
-        let mut devices = Vec::with_capacity(members.len());
-        let mut sbs: Vec<(PathBuf, Superblock)> = Vec::with_capacity(members.len());
-        for (path, partition) in members {
-            let (device, what) = Self::open_device(path, *partition, writable)
-                .with_context(|| format!("opening {}", path.display()))?;
-            let sb = read_sb(&device)
-                .map_err(|e| anyhow!("open Btrfs pool at {}{what}: {e}", path.display()))?;
-            sbs.push((path.clone(), sb));
-            devices.push(device);
-        }
         let describe = members
             .iter()
             .map(|(p, _)| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
+        // Read every member's superblock read-only first, so a missing
+        // member is refused naming it before any member is opened for
+        // writing: a read-only fixture must still report the missing
+        // device, not a permission error on a file it never needed to
+        // open writable.
+        let mut probe_devices = Vec::with_capacity(members.len());
+        let mut sbs: Vec<(PathBuf, Superblock)> = Vec::with_capacity(members.len());
+        for (path, partition) in members {
+            let (device, what) = Self::open_device(path, *partition, false)
+                .with_context(|| format!("opening {}", path.display()))?;
+            let sb = read_sb(&device)
+                .map_err(|e| anyhow!("open Btrfs pool at {}{what}: {e}", path.display()))?;
+            sbs.push((path.clone(), sb));
+            probe_devices.push(device);
+        }
         let mut missing = Vec::new();
         // The reader distinguishes different filesystems and seed/sprout
         // sets itself; only a set of members of one filesystem is
@@ -297,6 +302,17 @@ impl Mount {
             }
             missing = ids;
         }
+        let devices = if writable {
+            let mut devices = Vec::with_capacity(members.len());
+            for (path, partition) in members {
+                let (device, _) = Self::open_device(path, *partition, true)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                devices.push(device);
+            }
+            devices
+        } else {
+            probe_devices
+        };
         let read_devices: Vec<Arc<dyn BlockRead>> = devices
             .iter()
             .map(|d| d.clone() as Arc<dyn BlockRead>)
@@ -361,30 +377,34 @@ impl Mount {
     }
 
     fn open_with(image: &Path, partition: Option<usize>, writable: bool) -> Result<Self> {
-        let (device, what) = Self::open_device(image, partition, writable)?;
         // A single image that belongs to a multi-device pool is refused
         // here, naming the device ids it is missing, rather than asking
         // the reader to read one disk of a pool as though it were the
-        // whole pool.
+        // whole pool. Read the superblock read-only first, so the
+        // refusal comes before a writable open even when the fixture is
+        // read-only.
         let mut info = None;
-        if let Ok(sb) = read_sb(&device) {
-            if sb.num_devices > 1 {
-                let given: BTreeSet<u64> = [sb.dev_item.devid].into_iter().collect();
-                let sbs = [(image.to_path_buf(), sb.clone())];
-                let (_, ids) = missing_from_sbs(&sbs, sb.num_devices, &given);
-                return Err(anyhow!(
-                    "open Btrfs at {}: {}",
-                    image.display(),
-                    missing_pool_error(sb.num_devices, &given, &ids)
-                ));
+        if let Ok((probe, _)) = Self::open_device(image, partition, false) {
+            if let Ok(sb) = read_sb(&probe) {
+                if sb.num_devices > 1 {
+                    let given: BTreeSet<u64> = [sb.dev_item.devid].into_iter().collect();
+                    let sbs = [(image.to_path_buf(), sb.clone())];
+                    let (_, ids) = missing_from_sbs(&sbs, sb.num_devices, &given);
+                    return Err(anyhow!(
+                        "open Btrfs at {}: {}",
+                        image.display(),
+                        missing_pool_error(sb.num_devices, &given, &ids)
+                    ));
+                }
+                info = Some(DeviceInfo {
+                    devid: sb.dev_item.devid,
+                    path: image.to_path_buf(),
+                    total_bytes: sb.dev_item.total_bytes,
+                    uuid: sb.dev_item.uuid,
+                });
             }
-            info = Some(DeviceInfo {
-                devid: sb.dev_item.devid,
-                path: image.to_path_buf(),
-                total_bytes: sb.dev_item.total_bytes,
-                uuid: sb.dev_item.uuid,
-            });
         }
+        let (device, what) = Self::open_device(image, partition, writable)?;
         // rust-fs-btrfs 0.12.0 deprecates the read-only opener for one
         // release: `BtrfsVolume::open` validates through the same mount
         // but only lends it, while the write path here needs to own the
