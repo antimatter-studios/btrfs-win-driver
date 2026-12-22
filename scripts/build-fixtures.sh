@@ -9,17 +9,21 @@
 # two would agree with each other while disagreeing with every real
 # volume.
 #
-# Two fixtures are built:
+# Four fixtures are built:
 #
 # - btrfs-content.img: one 300 MiB single-device volume.
 # - btrfs-pool-1.img + btrfs-pool-2.img: a two-device pool with RAID1
 #   metadata and data, the same deliberate content on both members so a
 #   pool read is compared with the single-device read and with what the
 #   Linux kernel mounted from the same bytes.
+# - btrfs-md-1.img + btrfs-md-2.img: a two-member Linux md RAID1 array
+#   with mdadm metadata, carrying the same deliberate Btrfs content.
+# - btrfs-lvm.img: a disk holding an LVM physical volume, volume group
+#   and logical volume with the same deliberate Btrfs content.
 #
-# WHAT IT NEEDS. mkfs.btrfs and btrfs (btrfs-progs) and root, to
-# loop-mount the images and populate them. That means Linux: CI runs it
-# on ubuntu-latest. On macOS there is no mkfs.btrfs.
+# WHAT IT NEEDS. mkfs.btrfs and btrfs (btrfs-progs), mdadm, lvm2 and
+# root, to loop-mount the images and populate them. That means Linux:
+# CI runs it on ubuntu-latest. On macOS there is no mkfs.btrfs.
 #
 # THE CONTENT IS DELIBERATE. Every file exists because a test asserts
 # something specific about it (tests/mount_reads.rs, test-matrix.json).
@@ -32,10 +36,13 @@ OUT=${1:-.fixtures}
 IMG="$OUT/btrfs-content.img"
 POOL1="$OUT/btrfs-pool-1.img"
 POOL2="$OUT/btrfs-pool-2.img"
+MD1="$OUT/btrfs-md-1.img"
+MD2="$OUT/btrfs-md-2.img"
+LVMIMG="$OUT/btrfs-lvm.img"
 
-for tool in mkfs.btrfs btrfs python3 chattr lsattr losetup; do
+for tool in mkfs.btrfs btrfs python3 chattr lsattr losetup mdadm pvcreate vgcreate lvcreate; do
   command -v "$tool" >/dev/null || {
-    echo "build-fixtures.sh: $tool not found. Install btrfs-progs, e2fsprogs and util-linux (Linux); this cannot run on macOS." >&2
+    echo "build-fixtures.sh: $tool not found. Install btrfs-progs, e2fsprogs, util-linux, mdadm and lvm2 (Linux); this cannot run on macOS." >&2
     exit 1
   }
 done
@@ -192,7 +199,93 @@ POOL_LA=""
 POOL_LB=""
 trap - EXIT
 
+# --- the Linux md RAID1 fixture ---------------------------------------
+
+rm -f "$MD1" "$MD2"
+MD_MNT=$(mktemp -d)
+MD_LA=""
+MD_LB=""
+MD_ARRAY=""
+cleanup_md() {
+  umount "$MD_MNT" 2>/dev/null || true
+  rmdir "$MD_MNT" 2>/dev/null || true
+  if [ -n "$MD_ARRAY" ]; then
+    mdadm --stop "$MD_ARRAY" >/dev/null 2>&1 || true
+  fi
+  [ -z "$MD_LA" ] || losetup -d "$MD_LA" 2>/dev/null || true
+  [ -z "$MD_LB" ] || losetup -d "$MD_LB" 2>/dev/null || true
+}
+trap cleanup_md EXIT
+
+# 128 MiB per member, RAID1 with an mdadm 1.2 superblock: every member
+# carries the whole array, so a driver that understands the md layer can
+# read the Btrfs volume from one member image.
+truncate -s 128M "$MD1" "$MD2"
+MD_LA=$(losetup --find --show "$MD1")
+MD_LB=$(losetup --find --show "$MD2")
+MD_ARRAY="/dev/md/btrfsmd"
+mdadm --create "$MD_ARRAY" --run --metadata=1.2 --level=raid1 --raid-devices=2 \
+  --bitmap=none "$MD_LA" "$MD_LB"
+mkfs.btrfs -q -L MDTEST "$MD_ARRAY"
+mount "$MD_ARRAY" "$MD_MNT"
+populate "$MD_MNT"
+umount "$MD_MNT"
+rmdir "$MD_MNT"
+MD_MNT=""
+mdadm --stop "$MD_ARRAY"
+MD_ARRAY=""
+losetup -d "$MD_LA" "$MD_LB"
+MD_LA=""
+MD_LB=""
+trap - EXIT
+
+# --- the LVM fixture ---------------------------------------------------
+
+rm -f "$LVMIMG"
+LVM_MNT=$(mktemp -d)
+LVM_LOOP=""
+LVM_VG="btrfsvgtest"
+LVM_LV="btrfslv"
+cleanup_lvm() {
+  umount "$LVM_MNT" 2>/dev/null || true
+  rmdir "$LVM_MNT" 2>/dev/null || true
+  lvchange -an "$LVM_VG/$LVM_LV" 2>/dev/null || true
+  vgchange -an "$LVM_VG" 2>/dev/null || true
+  vgremove -ff -y "$LVM_VG" >/dev/null 2>&1 || true
+  if [ -n "$LVM_LOOP" ]; then
+    pvremove -ff -y "$LVM_LOOP" >/dev/null 2>&1 || true
+    losetup -d "$LVM_LOOP" 2>/dev/null || true
+  fi
+}
+trap cleanup_lvm EXIT
+
+# A 256 MiB disk with one PV, one VG and a 200 MiB logical volume
+# carrying the Btrfs filesystem.
+truncate -s 256M "$LVMIMG"
+LVM_LOOP=$(losetup --find --show "$LVMIMG")
+pvcreate -ff -y "$LVM_LOOP"
+vgcreate -y "$LVM_VG" "$LVM_LOOP"
+lvcreate -y -L 200M -n "$LVM_LV" "$LVM_VG"
+LVM_DEV="/dev/$LVM_VG/$LVM_LV"
+mkfs.btrfs -q -L LVMTEST "$LVM_DEV"
+mount "$LVM_DEV" "$LVM_MNT"
+populate "$LVM_MNT"
+umount "$LVM_MNT"
+rmdir "$LVM_MNT"
+LVM_MNT=""
+lvchange -an "$LVM_VG/$LVM_LV"
+vgchange -an "$LVM_VG"
+vgremove -ff -y "$LVM_VG"
+pvremove -ff -y "$LVM_LOOP"
+losetup -d "$LVM_LOOP"
+LVM_LOOP=""
+trap - EXIT
+
 echo "built $IMG"
 ls -la "$IMG"
 echo "built $POOL1 and $POOL2"
 ls -la "$POOL1" "$POOL2"
+echo "built $MD1 and $MD2"
+ls -la "$MD1" "$MD2"
+echo "built $LVMIMG"
+ls -la "$LVMIMG"

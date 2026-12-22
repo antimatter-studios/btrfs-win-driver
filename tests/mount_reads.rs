@@ -576,3 +576,122 @@ fn a_single_device_image_keeps_its_cli_output_and_path() {
     assert!(cat.status.success(), "btrfs cat failed");
     assert_eq!(cat.stdout, b"hello btrfs");
 }
+
+/// An md RAID1 member is read through its mdadm metadata: the Btrfs
+/// volume opens read-only and lists and reads what the kernel wrote
+/// through the array, matching the single-device fixture.
+#[test]
+fn an_md_raid_member_opens_and_reads_the_same_as_the_single_device() {
+    let path = common::md_fixture();
+    let single = mount();
+    let m = Mount::open(&path, None)
+        .unwrap_or_else(|e| panic!("Mount::open on the md fixture {}: {e:#}", path.display()));
+    assert!(!m.is_writable(), "an md disk is read-only by default");
+    assert_eq!(m.label(), "MDTEST");
+    assert_eq!(
+        names(&m, "/"),
+        names(&single, "/"),
+        "the md member lists a different root from the single-device fixture"
+    );
+    for path in [
+        "/small.txt",
+        "/pattern.bin",
+        "/dir/nested/deep/leaf.txt",
+        "/dir/one.txt",
+        "/compressed/zstd.txt",
+        "/subvol/inside.txt",
+        "/snap/inside.txt",
+    ] {
+        assert_eq!(
+            m.read_path(path).unwrap_or_else(|e| panic!("md read {path}: {e}")),
+            single
+                .read_path(path)
+                .unwrap_or_else(|e| panic!("single read {path}: {e}")),
+            "md read of {path} differs from the single-device fixture"
+        );
+    }
+}
+
+/// An LVM physical volume with a volume group and a Btrfs logical volume
+/// is read through its LVM metadata: the volume opens read-only and
+/// lists and reads what the kernel wrote through the logical volume.
+#[test]
+fn an_lvm_logical_volume_opens_and_reads_the_same_as_the_single_device() {
+    let path = common::lvm_fixture();
+    let single = mount();
+    let m = Mount::open(&path, None)
+        .unwrap_or_else(|e| panic!("Mount::open on the LVM fixture {}: {e:#}", path.display()));
+    assert!(!m.is_writable(), "an LVM disk is read-only by default");
+    assert_eq!(m.label(), "LVMTEST");
+    assert_eq!(
+        names(&m, "/"),
+        names(&single, "/"),
+        "the LVM volume lists a different root from the single-device fixture"
+    );
+    for path in [
+        "/small.txt",
+        "/pattern.bin",
+        "/dir/nested/deep/leaf.txt",
+        "/dir/one.txt",
+        "/compressed/zstd.txt",
+        "/subvol/inside.txt",
+        "/snap/inside.txt",
+    ] {
+        assert_eq!(
+            m.read_path(path).unwrap_or_else(|e| panic!("LVM read {path}: {e}")),
+            single
+                .read_path(path)
+                .unwrap_or_else(|e| panic!("single read {path}: {e}")),
+            "LVM read of {path} differs from the single-device fixture"
+        );
+    }
+}
+
+/// `btrfs info`, `ls` and `cat` open both the md RAID member and the
+/// LVM logical-volume disk image by their own path.
+#[test]
+fn the_cli_opens_md_and_lvm_images_for_info_ls_and_cat() {
+    for (path, label) in [
+        (common::md_fixture(), "MDTEST"),
+        (common::lvm_fixture(), "LVMTEST"),
+    ] {
+        let info = run(&["info", "{PATH}"], &[path.as_path()]);
+        assert!(
+            info.status.success(),
+            "btrfs info failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&info.stderr)
+        );
+        let out = String::from_utf8_lossy(&info.stdout);
+        assert!(
+            out.contains(&format!("label            \"{label}\"")),
+            "btrfs info on {} did not report label {label}: {out}",
+            path.display()
+        );
+
+        let ls = run(&["ls", "{PATH}", "/"], &[path.as_path()]);
+        assert!(
+            ls.status.success(),
+            "btrfs ls failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&ls.stderr)
+        );
+        let out = String::from_utf8_lossy(&ls.stdout);
+        for name in ["small.txt", "pattern.bin", "dir", "compressed", "subvol", "snap"] {
+            assert!(
+                out.contains(name),
+                "btrfs ls on {} omitted {name}: {out}",
+                path.display()
+            );
+        }
+
+        let cat = run(&["cat", "{PATH}", "/small.txt"], &[path.as_path()]);
+        assert!(
+            cat.status.success(),
+            "btrfs cat failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&cat.stderr)
+        );
+        assert_eq!(cat.stdout, b"hello btrfs");
+    }
+}
