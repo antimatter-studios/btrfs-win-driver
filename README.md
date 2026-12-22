@@ -28,6 +28,11 @@ and tested against real filesystems. First release pending.
   with `--part N` for one partition of a whole-disk image.
 - **Subvolumes and snapshots** are crossed into, so they appear as the
   directories they are under Linux.
+- **Symlinks** are listed as links and followed: opening a file symlink
+  reads its target's bytes, a directory symlink lists and walks through
+  its target, and symlinks into a subvolume resolve as a path crossing
+  does. A dangling target, one climbing above the volume root, or a loop
+  is refused as not found rather than serving another file.
 - **Compressed files** (zlib, lzo and zstd) decompress, and every checksum type
   Btrfs uses is verified by the reader.
 - The ranged-read path serves exactly the window Windows asks for, so a
@@ -65,7 +70,6 @@ Not yet:
   subvolume.** Writing an existing file in a writable non-default
   subvolume works, but other changes there are refused as read-only.
   Timestamps are not updated by a write.
-- **Symlinks** are listed as reparse points but not followed.
 - **Multi-device pools** (RAID across several disks) open only through the
   reader's API, not the CLI or the mount.
 - **Synology and other md/LVM disks** need the md/LVM layer first.
