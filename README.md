@@ -117,8 +117,9 @@ with sector-aligned I/O, so 4Kn drives work.
 
 ## Install
 
-Once released, `winget install AntimatterStudios.btrfs-win-driver`, or the
-`btrfs-win-driver-<ver>-<arch>-Setup.exe` from Releases (`x64` or `arm64`).
+Run the `btrfs-win-driver-<ver>-<arch>-Setup.exe` from
+[Releases](https://github.com/antimatter-studios/btrfs-win-driver/releases)
+(`x64` or `arm64`). It is not on winget yet.
 The installer chains WinFsp if it is missing, puts `btrfs.exe` and
 `Mount-Btrfs.ps1` in `C:\Program Files\btrfs-win-driver\`, and adds a
 **Mount as btrfs** verb to `.img` files in Explorer.
@@ -167,7 +168,7 @@ and `fs-windows-test-harness.toml`.
 The latest releases; every change, with the reasoning behind it, is in
 [CHANGELOG.md](CHANGELOG.md).
 
-No release yet.
+- [v0.1.0](https://github.com/antimatter-studios/btrfs-win-driver/releases/tag/v0.1.0): the first release, a pre-release.
 
 ## Licence
 
