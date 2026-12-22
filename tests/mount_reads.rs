@@ -14,12 +14,28 @@ use btrfs_win_driver::mount::Mount;
 use common::{fixture, mount};
 use fs_btrfs::Error;
 
+/// The documented Windows representation of a directory entry name: valid
+/// UTF-8 not starting with `%btrfs-raw-` is unchanged; every other name
+/// is that prefix followed by its bytes in lowercase hex.
+fn represented(name: &[u8]) -> String {
+    match std::str::from_utf8(name) {
+        Ok(s) if !s.starts_with("%btrfs-raw-") => s.to_string(),
+        _ => {
+            let mut out = String::from("%btrfs-raw-");
+            for byte in name {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+    }
+}
+
 fn names(m: &Mount, path: &str) -> Vec<String> {
     let mut v: Vec<String> = m
         .children(path.as_bytes())
         .unwrap_or_else(|e| panic!("list {path}: {e}"))
         .into_iter()
-        .map(|c| String::from_utf8(c.name).expect("fixture names are UTF-8"))
+        .map(|c| represented(&c.name))
         .collect();
     v.sort();
     v
@@ -53,6 +69,7 @@ fn the_root_lists_every_entry_and_nothing_else() {
         "manyentries",
         "naïve-café.txt",
         "nocow",
+        "%btrfs-raw-6e6f6e7574662dff2e747874",
         "pattern.bin",
         "small.txt",
         "snap",
@@ -91,6 +108,51 @@ fn a_non_ascii_name_resolves() {
     assert_eq!(
         m.read_path("/naïve-café.txt").expect("read"),
         b"unicode name"
+    );
+}
+
+/// The non-UTF-8 fixture is returned by Mount::children as the bytes
+/// stored on disk, beside every other entry, and resolves by those bytes.
+#[test]
+fn a_non_utf8_name_is_listed_through_children_and_readable() {
+    let m = mount();
+    let root = m.children(b"/").expect("list /");
+    assert_eq!(root.len(), 17, "every fixture entry is listed");
+    let child = root
+        .iter()
+        .find(|c| c.name == b"nonutf-\xff.txt")
+        .expect("the non-UTF-8 fixture entry is listed with its raw name bytes");
+    assert!(!child.subvolume);
+    let target = m.resolve(b"/nonutf-\xff.txt").expect("resolve raw bytes");
+    let mut buf = vec![0u8; 32];
+    let n = m.read_at(&target, 0, &mut buf).expect("read_at");
+    assert_eq!(&buf[..n], b"non-utf8 content");
+}
+
+/// `btrfs ls` prints a non-UTF-8 name with the documented representation,
+/// and prints every valid UTF-8 name unchanged.
+#[test]
+fn btrfs_ls_prints_a_non_utf8_name_unambiguously() {
+    let image = fixture();
+    let out = run(&["ls", "{PATH}", "/"], &[image.as_path()]);
+    assert!(
+        out.status.success(),
+        "btrfs ls failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("btrfs ls emits a UTF-8 representation");
+    let want = "%btrfs-raw-6e6f6e7574662dff2e747874";
+    assert!(
+        stdout.lines().any(|line| line.ends_with(want)),
+        "btrfs ls did not print the documented representation {want}: {stdout}"
+    );
+    assert!(
+        !stdout.contains('\u{fffd}'),
+        "btrfs ls printed a lossy replacement instead of the documented representation: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with(" naïve-café.txt")),
+        "btrfs ls changed the valid UTF-8 name: {stdout}"
     );
 }
 
