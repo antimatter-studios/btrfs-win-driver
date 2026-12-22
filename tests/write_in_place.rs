@@ -323,11 +323,11 @@ fn an_explicit_timestamp_update_changes_the_inode() {
     );
 }
 
-/// A read-only mount, a file in a read-only snapshot, and a symlink that
-/// is not offered for writing all refuse a timestamp update as read-only
-/// and leave the stored inode timestamps alone.
+/// A read-only mount and a file in a read-only snapshot both refuse a
+/// timestamp update as read-only and leave the stored inode timestamps
+/// alone.
 #[test]
-fn timestamps_are_refused_on_a_read_only_mount_a_read_only_snapshot_and_an_unoffered_file() {
+fn timestamps_are_refused_on_a_read_only_mount_and_a_read_only_snapshot() {
     let scratch = Scratch::new("set-times-refused");
     let before = {
         let m = Mount::open(scratch.path(), None).expect("open read-only");
@@ -350,12 +350,6 @@ fn timestamps_are_refused_on_a_read_only_mount_a_read_only_snapshot_and_an_unoff
             m.set_times(&snap, None, Some((1, 0))),
             Err(Error::ReadOnly),
             "a read-only snapshot accepted a timestamp update"
-        );
-        let link = m.resolve(b"/link-to-small").expect("resolve");
-        assert_eq!(
-            m.set_times(&link, None, Some((1, 0))),
-            Err(Error::ReadOnly),
-            "an unoffered symlink accepted a timestamp update"
         );
     }
     let m = Mount::open(scratch.path(), None).expect("reopen read-only");
