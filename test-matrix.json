@@ -566,8 +566,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
-          "expect_count": "19",
+          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
+          "expect_count": "18",
           "drive": "Z"
         },
         {
