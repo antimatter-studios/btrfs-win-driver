@@ -76,6 +76,9 @@ pull request; a release gathers them into a section here.
   matrix scenarios write through a `--rw` mount and refuse through a
   read-only one.
 
+- **A mounted volume's serial number is its own**, the first eight digits of
+  the filesystem's UUID, as `vol X:` prints it.
+
 ### Changed
 
 - **The repository is GPL-3.0-or-later, the licence of the program it builds.** It

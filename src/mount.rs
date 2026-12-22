@@ -1728,6 +1728,7 @@ mod winfsp_adapter {
 
         let sector = mount.fs.superblock().sectorsize.min(4096) as u16;
         let read_only = !mount.is_writable();
+        let fsid = mount.fs.superblock().fsid;
         let ctx = BtrfsContext {
             read_only,
             label: mount.label(),
@@ -1745,7 +1746,9 @@ mod winfsp_adapter {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .read_only_volume(read_only)
-            .filesystem_name("btrfs");
+            .filesystem_name("btrfs")
+            // The volume's own, so Windows never takes two volumes for one.
+            .volume_serial_number(winfsp_fs_skeleton::translate::volume_serial(&fsid));
 
         // The locking strategy is named rather than inferred: winfsp-rs
         // carries it as a type parameter, and two impls' methods collide
