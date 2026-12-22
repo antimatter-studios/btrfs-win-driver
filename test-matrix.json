@@ -840,6 +840,147 @@
           "drive": "Z"
         }
       ]
+    },
+
+    "pool-info-ls-cat": {
+      "status": "pending",
+      "image": "btrfs-pool-1.img",
+      "device2": "btrfs-pool-2.img",
+      "_attempts": [],
+      "_notes": "The two-device RAID1 pool read by the CLI, naming the second member with --device: info reports the label, both members and total size, ls lists the same root as the single-device fixture, and cat reads /pattern.bin byte for byte.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "verify-info-pool",
+          "expect_args": "'--expect-stdout-contains' 'label            \"POOLTEST\"' '--expect-stdout-contains' 'devices          2' '--expect-stdout-contains' 'total bytes      268435456' '--expect-stdout-contains' 'device 1' '--expect-stdout-contains' 'device 2'"
+        },
+        {
+          "op": "verify-ls-pool",
+          "path": "/",
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-count' '16'"
+        },
+        {
+          "op": "verify-cat-pool",
+          "path": "/pattern.bin",
+          "expect_args": "'--expect-size' '3145728' '--expect-sha256' 'ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9'"
+        }
+      ]
+    },
+    "win-mount-pool-ls-and-cat": {
+      "status": "pending",
+      "image": "btrfs-pool-1.img",
+      "device2": "btrfs-pool-2.img",
+      "_attempts": [],
+      "_notes": "A two-device RAID1 pool mounted read-only through WinFsp: the root listing and a 3 MiB ranged read crossing member extents, both naming the second member with --device.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-1.img",
+          "dest": "{vm.workdir}/btrfs-pool-1.img"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-2.img",
+          "dest": "{vm.workdir}/btrfs-pool-2.img"
+        },
+        {
+          "op": "win-ls-via-mount-pool",
+          "path": "/",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
+          "expect_count": "18",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount-pool",
+          "path": "/pattern.bin",
+          "expect_content": "__none__",
+          "expect_size": "3145728",
+          "expect_sha256": "ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9",
+          "drive": "Z"
+        }
+      ]
+    },
+    "ro-mount-pool-refuses-writes": {
+      "status": "pending",
+      "image": "btrfs-pool-1.img",
+      "device2": "btrfs-pool-2.img",
+      "_attempts": [],
+      "_notes": "A two-device pool mounted without --rw stays read-only: even its nodatacow file is not opened for writing, and is unchanged afterwards.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-1.img",
+          "dest": "{vm.workdir}/btrfs-pool-1.img"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-2.img",
+          "dest": "{vm.workdir}/btrfs-pool-2.img"
+        },
+        {
+          "op": "win-overwrite-via-mount-pool",
+          "path": "/nocow/data.bin",
+          "offset": "65530",
+          "content": "written through WinFsp, in place",
+          "expect": "refused",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount-pool",
+          "path": "/nocow/data.bin",
+          "expect_content": "__none__",
+          "expect_size": "1048576",
+          "expect_sha256": "82d2c958df6a38a76154b28789469c4a29920c47d8f839d5bb74315116324f33",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-mount-pool-overwrite-nocow": {
+      "status": "pending",
+      "image": "btrfs-pool-1.img",
+      "device2": "btrfs-pool-2.img",
+      "_attempts": [],
+      "_notes": "A two-device pool mounted with --rw: 32 bytes overwrite /nocow/data.bin across a 64 KiB boundary through the Windows cache; mounted again read-only, the file is the pattern with exactly those bytes replaced.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-1.img",
+          "dest": "{vm.workdir}/btrfs-pool-1.img"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-pool-2.img",
+          "dest": "{vm.workdir}/btrfs-pool-2.img"
+        },
+        {
+          "op": "win-overwrite-via-mount-pool",
+          "path": "/nocow/data.bin",
+          "offset": "65530",
+          "content": "written through WinFsp, in place",
+          "expect": "written",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-cat-via-mount-pool",
+          "path": "/nocow/data.bin",
+          "expect_content": "__none__",
+          "expect_size": "1048576",
+          "expect_sha256": "4c455944729590d1fcef3ab2dbc5cb7a283a360d1d8c0946206baddcf51020a9",
+          "drive": "Z"
+        }
+      ]
     }
   }
 }

@@ -18,11 +18,34 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct ImgArg {
-    /// Btrfs filesystem image or device.
+    /// Btrfs filesystem image or device (the first member of a pool).
     image: PathBuf,
     /// 1-indexed partition within a whole-disk image.
     #[arg(long)]
     part: Option<usize>,
+    /// Additional member of a multi-device Btrfs pool; repeat for every
+    /// member. Members are told apart by their own superblocks.
+    #[arg(long = "device", value_name = "IMAGE")]
+    devices: Vec<PathBuf>,
+    /// Allow a pool with missing members to be opened read-only, through
+    /// rust-fs-btrfs's degraded read. Refused with --rw.
+    #[arg(long)]
+    degraded: bool,
+}
+
+impl ImgArg {
+    /// Every member of the pool, the positional image first.
+    fn members(&self) -> Vec<(PathBuf, Option<usize>)> {
+        let mut members = vec![(self.image.clone(), self.part)];
+        members.extend(self.devices.iter().map(|path| (path.clone(), None)));
+        members
+    }
+
+    /// Whether this names a pool rather than the single-device path:
+    /// additional members, or an explicit degraded read.
+    fn is_pool(&self) -> bool {
+        !self.devices.is_empty() || self.degraded
+    }
 }
 
 #[derive(Subcommand)]
@@ -56,6 +79,10 @@ enum Cmd {
         /// Byte offset in the file to write at.
         #[arg(long, default_value_t = 0)]
         offset: u64,
+        /// Accepted for symmetry with `mount --rw`; `write` is always
+        /// read-write.
+        #[arg(long)]
+        rw: bool,
     },
     /// Create an empty regular file in the default subvolume.
     Create {
@@ -100,11 +127,10 @@ enum Cmd {
     /// `--rw`. Blocks until Ctrl-C. Needs Windows and a build with
     /// `--features mount`.
     Mount {
-        disk: String,
+        #[command(flatten)]
+        img: ImgArg,
         #[arg(long)]
         drive: String,
-        #[arg(long)]
-        part: Option<usize>,
         /// Accept writes rust-fs-btrfs makes: overwrites and writes
         /// that grow a file (copy-on-write for an ordinary file and in
         /// place for `nodatacow` blocks) in the default subvolume or a
@@ -118,8 +144,23 @@ enum Cmd {
 }
 
 fn open(img: &ImgArg) -> Result<mount::Mount> {
-    mount::Mount::open(&img.image, img.part)
-        .with_context(|| format!("opening {}", img.image.display()))
+    if img.is_pool() {
+        mount::Mount::open_members(&img.members(), false, img.degraded)
+            .with_context(|| format!("opening {}", img.image.display()))
+    } else {
+        mount::Mount::open(&img.image, img.part)
+            .with_context(|| format!("opening {}", img.image.display()))
+    }
+}
+
+fn open_rw(img: &ImgArg) -> Result<mount::Mount> {
+    if img.is_pool() {
+        mount::Mount::open_members(&img.members(), true, img.degraded)
+            .with_context(|| format!("opening {}", img.image.display()))
+    } else {
+        mount::Mount::open_rw(&img.image, img.part)
+            .with_context(|| format!("opening {}", img.image.display()))
+    }
 }
 
 fn uuid(bytes: &[u8; 16]) -> String {
@@ -145,6 +186,25 @@ fn cmd_info(img: &ImgArg) -> Result<()> {
     println!("total bytes      {}", sb.total_bytes);
     println!("bytes used       {}", sb.bytes_used);
     println!("devices          {}", sb.num_devices);
+    if m.devices().len() > 1 || sb.num_devices > 1 {
+        for d in m.devices() {
+            println!(
+                "device {:<9} {} ({} bytes, uuid {})",
+                d.devid,
+                d.path.display(),
+                d.total_bytes,
+                uuid(&d.uuid)
+            );
+        }
+        if !m.missing_devices().is_empty() {
+            let ids: Vec<String> = m
+                .missing_devices()
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
+            println!("missing devices  {}", ids.join(", "));
+        }
+    }
     println!("checksum         {:?}", sb.csum_type);
     println!("incompat flags   0x{:016X}", sb.incompat_flags);
     println!("compat_ro flags  0x{:016X}", sb.compat_ro_flags);
@@ -185,8 +245,8 @@ fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
     use std::io::Read;
     let mut data = Vec::new();
     std::io::stdin().read_to_end(&mut data)?;
-    let mut m = mount::Mount::open_rw(&img.image, img.part)
-        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    let mut m =
+        open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     let target = m
         .resolve(path.as_bytes())
         .map_err(|e| anyhow!("lookup {path}: {e}"))?;
@@ -198,8 +258,8 @@ fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
 }
 
 fn cmd_create(img: &ImgArg, path: &str) -> Result<()> {
-    let mut m = mount::Mount::open_rw(&img.image, img.part)
-        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    let mut m =
+        open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     m.create(path.as_bytes(), 0o644)
         .map_err(|e| anyhow!("create {path}: {e}"))?;
     println!("created {path}");
@@ -207,8 +267,8 @@ fn cmd_create(img: &ImgArg, path: &str) -> Result<()> {
 }
 
 fn cmd_truncate(img: &ImgArg, path: &str, size: u64) -> Result<()> {
-    let mut m = mount::Mount::open_rw(&img.image, img.part)
-        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    let mut m =
+        open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     m.truncate(path.as_bytes(), size)
         .map_err(|e| anyhow!("truncate {path} to {size}: {e}"))?;
     println!("truncated {path} to {size} bytes");
@@ -216,8 +276,8 @@ fn cmd_truncate(img: &ImgArg, path: &str, size: u64) -> Result<()> {
 }
 
 fn cmd_rename(img: &ImgArg, from: &str, to: &str, replace: bool) -> Result<()> {
-    let mut m = mount::Mount::open_rw(&img.image, img.part)
-        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    let mut m =
+        open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     m.rename(from.as_bytes(), to.as_bytes(), replace)
         .map_err(|e| anyhow!("rename {from} to {to}: {e}"))?;
     println!("renamed {from} to {to}");
@@ -225,8 +285,8 @@ fn cmd_rename(img: &ImgArg, from: &str, to: &str, replace: bool) -> Result<()> {
 }
 
 fn cmd_delete(img: &ImgArg, path: &str) -> Result<()> {
-    let mut m = mount::Mount::open_rw(&img.image, img.part)
-        .with_context(|| format!("opening {} for writing", img.image.display()))?;
+    let mut m =
+        open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     m.delete(path.as_bytes())
         .map_err(|e| anyhow!("delete {path}: {e}"))?;
     println!("deleted {path}");
@@ -238,7 +298,12 @@ fn main() -> Result<()> {
         Cmd::Info(a) => cmd_info(&a),
         Cmd::Ls { img, path } => cmd_ls(&img, &path),
         Cmd::Cat { img, path } => cmd_cat(&img, &path),
-        Cmd::Write { img, path, offset } => cmd_write(&img, &path, offset),
+        Cmd::Write {
+            img,
+            path,
+            offset,
+            rw: _,
+        } => cmd_write(&img, &path, offset),
         Cmd::Create { img, path } => cmd_create(&img, &path),
         Cmd::Truncate { img, path, size } => cmd_truncate(&img, &path, size),
         Cmd::Rename {
@@ -251,19 +316,9 @@ fn main() -> Result<()> {
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),
-        Cmd::Mount {
-            disk,
-            drive,
-            part,
-            rw,
-        } => {
-            let path = PathBuf::from(&disk);
-            let m = if rw {
-                mount::Mount::open_rw(&path, part)
-            } else {
-                mount::Mount::open(&path, part)
-            }
-            .with_context(|| format!("opening Btrfs on {disk}"))?;
+        Cmd::Mount { img, drive, rw } => {
+            let m = if rw { open_rw(&img) } else { open(&img) }
+                .with_context(|| format!("opening Btrfs on {}", img.image.display()))?;
             m.run(&drive)
         }
     }

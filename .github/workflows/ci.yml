@@ -225,6 +225,7 @@ jobs:
       - name: Run every test against it
         env:
           BTRFS_TEST_IMAGE: ${{ github.workspace }}/.fixtures/btrfs-content.img
+          BTRFS_TEST_POOL_DIR: ${{ github.workspace }}/.fixtures
         run: |
           set -euo pipefail
           mkdir -p tmp/logs
@@ -237,8 +238,8 @@ jobs:
       - name: every fixture test executed
         run: |
           set -euo pipefail
-          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 15
-          bash scripts/matrix-floor.sh tmp/logs/fixtures-write.log 8
+          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 20
+          bash scripts/matrix-floor.sh tmp/logs/fixtures-write.log 22
 
       # The write tests above read back through the driver, so they prove
       # only that it agrees with itself. These judges are independent of
@@ -249,6 +250,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --no-default-features --bin btrfs
           sudo scripts/oracle-write.sh target/debug/btrfs .fixtures/btrfs-content.img
+          sudo scripts/oracle-pool.sh target/debug/btrfs .fixtures/btrfs-pool-1.img .fixtures/btrfs-pool-2.img
 
   # The half that only exists on Windows, and the reason this file is
   # worth its runtime.

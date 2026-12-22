@@ -35,3 +35,31 @@ pub fn fixture() -> PathBuf {
 pub fn mount() -> Mount {
     Mount::open(&fixture(), None).expect("Mount::open on the Btrfs fixture")
 }
+
+/// The two member images of the RAID1 pool fixture:
+/// `BTRFS_TEST_POOL_DIR` if set (CI sets it), else `.fixtures`.
+/// Panics unless both images exist.
+pub fn pool_fixture() -> (PathBuf, PathBuf) {
+    let dir = match std::env::var("BTRFS_TEST_POOL_DIR") {
+        Ok(explicit) => PathBuf::from(explicit),
+        Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".fixtures"),
+    };
+    let a = dir.join("btrfs-pool-1.img");
+    let b = dir.join("btrfs-pool-2.img");
+    for path in [&a, &b] {
+        assert!(
+            path.exists(),
+            "no multi-device Btrfs fixture at {}. Build it on Linux with \
+             `sudo scripts/build-fixtures.sh` (needs mkfs.btrfs and root), or set \
+             BTRFS_TEST_POOL_DIR.",
+            path.display()
+        );
+    }
+    (a, b)
+}
+
+/// The pool fixture, opened read-only through the driver's pool path.
+pub fn pool_mount() -> Mount {
+    let (a, b) = pool_fixture();
+    Mount::open_pool(&[a, b]).expect("Mount::open_pool on the Btrfs pool fixture")
+}
