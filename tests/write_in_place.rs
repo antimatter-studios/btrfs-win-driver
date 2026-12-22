@@ -614,3 +614,182 @@ fn a_symlink_to_a_nodatacow_file_follows_the_targets_write_offer() {
         assert!(m.can_write(&target).expect("can_write"));
     }
 }
+
+/// Copies of both member images of the two-device RAID1 pool fixture for
+/// one test, removed when the test ends.
+struct PoolScratch(PathBuf, PathBuf);
+
+impl PoolScratch {
+    fn new(test: &str) -> Self {
+        let (src_a, src_b) = common::pool_fixture();
+        let base = std::env::temp_dir();
+        let a = base.join(format!(
+            "btrfs-win-driver-pool-{}-{test}-1.img",
+            std::process::id()
+        ));
+        let b = base.join(format!(
+            "btrfs-win-driver-pool-{}-{test}-2.img",
+            std::process::id()
+        ));
+        std::fs::copy(&src_a, &a).expect("copy the first pool fixture");
+        std::fs::copy(&src_b, &b).expect("copy the second pool fixture");
+        Self(a, b)
+    }
+
+    fn paths(&self) -> [&Path; 2] {
+        [&self.0, &self.1]
+    }
+
+    fn open_rw(&self) -> Mount {
+        Mount::open_pool_rw(&[self.0.clone(), self.1.clone()])
+            .expect("Mount::open_pool_rw on a copy of the pool fixture")
+    }
+
+    fn reread(&self, path: &str) -> Vec<u8> {
+        Mount::open_pool(&[self.0.clone(), self.1.clone()])
+            .expect("Mount::open_pool after the write")
+            .read_path(path)
+            .unwrap_or_else(|e| panic!("read {path} after the pool write: {e}"))
+    }
+}
+
+impl Drop for PoolScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+fn run_cli_write(scratch: &PoolScratch, path: &str, offset: usize, data: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let [a, b] = scratch.paths();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_btrfs"))
+        .arg("write")
+        .arg(a)
+        .arg(path)
+        .arg("--offset")
+        .arg(offset.to_string())
+        .arg("--device")
+        .arg(b)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn btrfs write");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(data)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for btrfs write")
+}
+
+/// A copy-on-write overwrite, an in-place nodatacow overwrite and a new
+/// grown file all land on the two-device pool and read back through a
+/// fresh read-only pool exactly as the single-device fixture writes them.
+#[test]
+fn a_multi_device_pool_writes_copy_on_write_and_in_place_and_reads_back() {
+    let scratch = PoolScratch::new("write");
+    let cow_offset = 4090usize;
+    let cow = b"written to a multi-device pool";
+    let inplace_offset = 4090usize;
+    let inplace = b"in place on a multi-device pool";
+    let first = b"new file on the pool";
+    let last = b"grown";
+    {
+        let mut m = scratch.open_rw();
+        assert!(m.is_writable());
+        let target = m.resolve(b"/pattern.bin").expect("resolve pattern.bin");
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write pattern.bin"));
+        let n = m.write(&target, cow_offset as u64, cow).expect("write pattern.bin");
+        assert_eq!(n, cow.len());
+
+        let target = m.resolve(NOCOW.as_bytes()).expect("resolve nocow");
+        assert!(m.can_write(&target).expect("can_write nocow"));
+        let n = m
+            .write_in_place(&target, inplace_offset as u64, inplace)
+            .expect("write_in_place nocow");
+        assert_eq!(n, inplace.len());
+
+        m.create(b"/pool-new.txt", 0o644).expect("create pool-new.txt");
+        let target = m.resolve(b"/pool-new.txt").expect("resolve pool-new.txt");
+        assert!(m.can_write(&target).expect("can_write pool-new.txt"));
+        m.write(&target, 0, first).expect("write pool-new.txt");
+        let target = m.resolve(b"/pool-new.txt").expect("resolve grown");
+        m.write(&target, 4096, last).expect("grow pool-new.txt");
+        let target = m.resolve(b"/pool-new.txt").expect("resolve size");
+        assert_eq!(target.inode.size, 4096 + last.len() as u64);
+    }
+
+    let mut want_cow = pattern(3 * 1024 * 1024);
+    want_cow[cow_offset..cow_offset + cow.len()].copy_from_slice(cow);
+    assert_eq!(
+        scratch.reread("/pattern.bin"),
+        want_cow,
+        "the copy-on-write pool write did not read back"
+    );
+
+    let mut want_inplace = pattern(NOCOW_SIZE);
+    want_inplace[inplace_offset..inplace_offset + inplace.len()].copy_from_slice(inplace);
+    assert_eq!(
+        scratch.reread(NOCOW),
+        want_inplace,
+        "the in-place pool write did not read back"
+    );
+
+    let mut want_new = first.to_vec();
+    want_new.resize(4096, 0);
+    want_new.extend_from_slice(last);
+    assert_eq!(
+        scratch.reread("/pool-new.txt"),
+        want_new,
+        "the new grown file on the pool did not read back"
+    );
+    assert_eq!(
+        scratch.reread("/small.txt"),
+        b"hello btrfs",
+        "a file beside the writes changed"
+    );
+}
+
+/// `btrfs write` names the other pool members with `--device` and
+/// writes copy-on-write and in-place data through the pool.
+#[test]
+fn the_cli_writes_a_multi_device_pool() {
+    let scratch = PoolScratch::new("cli-write");
+    let cow_offset = 4090usize;
+    let cow = b"cli write to a multi-device pool";
+    let out = run_cli_write(&scratch, "/pattern.bin", cow_offset, cow);
+    assert!(
+        out.status.success(),
+        "btrfs write failed on the pool: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut want_cow = pattern(3 * 1024 * 1024);
+    want_cow[cow_offset..cow_offset + cow.len()].copy_from_slice(cow);
+    assert_eq!(
+        scratch.reread("/pattern.bin"),
+        want_cow,
+        "the CLI copy-on-write write to the pool did not read back"
+    );
+
+    let inplace_offset = 4090usize;
+    let inplace = b"cli in place on a pool";
+    let out = run_cli_write(&scratch, NOCOW, inplace_offset, inplace);
+    assert!(
+        out.status.success(),
+        "btrfs write failed in place on the pool: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut want_inplace = pattern(NOCOW_SIZE);
+    want_inplace[inplace_offset..inplace_offset + inplace.len()].copy_from_slice(inplace);
+    assert_eq!(
+        scratch.reread(NOCOW),
+        want_inplace,
+        "the CLI in-place write to the pool did not read back"
+    );
+}

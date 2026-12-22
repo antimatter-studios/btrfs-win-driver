@@ -31,3 +31,11 @@ fi
 mkdir -p "$dest"
 cp "$src_dir/$image" "$dest/$image"
 echo "[build-btrfs-image] $image -> $dest"
+# The two-device RAID1 pool fixture is two files: staging either member
+# stages both, so every scenario that names btrfs-pool-1.img has the
+# second member beside it for --device.
+if [ "$image" = "btrfs-pool-1.img" ]; then
+    [ -f "$src_dir/btrfs-pool-2.img" ] || { echo "build-btrfs-image.sh: $src_dir has no btrfs-pool-2.img" >&2; exit 1; }
+    cp "$src_dir/btrfs-pool-2.img" "$dest/btrfs-pool-2.img"
+    echo "[build-btrfs-image] btrfs-pool-2.img -> $dest"
+fi

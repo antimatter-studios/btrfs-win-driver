@@ -269,3 +269,310 @@ fn volume_totals_are_the_superblocks() {
     assert_eq!(free, sb.total_bytes - sb.bytes_used);
     assert!(free < total);
 }
+
+/// The CLI binary under test, built alongside the integration tests.
+fn btrfs_cmd() -> std::process::Command {
+    std::process::Command::new(env!("CARGO_BIN_EXE_btrfs"))
+}
+
+fn run(args: &[&str], paths: &[&std::path::Path]) -> std::process::Output {
+    let mut command = btrfs_cmd();
+    let mut paths = paths.iter();
+    for arg in args {
+        if *arg == "{PATH}" {
+            command.arg(paths.next().expect("a path for {PATH}"));
+        } else {
+            command.arg(arg);
+        }
+    }
+    command
+        .args(paths.map(|p| p.as_os_str().to_str().expect("UTF-8 path")))
+        .output()
+        .expect("run btrfs")
+}
+
+/// A two-device RAID1 pool opens, reports both members, and reads the same
+/// bytes and listings as the single-device fixture and the Linux kernel
+/// wrote.
+#[test]
+fn a_multi_device_pool_reads_the_same_bytes_and_listings_as_the_single_device() {
+    let (a, b) = common::pool_fixture();
+    let m = Mount::open_pool(&[a, b]).expect("Mount::open_pool");
+    assert!(!m.is_writable(), "a pool is read-only by default");
+    assert_eq!(m.label(), "POOLTEST");
+    let sb = m.fs.superblock();
+    assert_eq!(sb.num_devices, 2, "the pool spans two devices");
+    assert_eq!(
+        sb.total_bytes,
+        2 * 128 * 1024 * 1024,
+        "the pool is two 128 MiB members"
+    );
+    let devices = m.devices();
+    assert_eq!(devices.len(), 2, "both members are reported");
+    let mut ids: Vec<u64> = devices.iter().map(|d| d.devid).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 2], "the members' device ids");
+    for d in devices {
+        assert_eq!(d.total_bytes, 128 * 1024 * 1024, "device {}", d.devid);
+        assert!(d.path.exists(), "device {} path {}", d.devid, d.path.display());
+    }
+    assert!(
+        m.missing_devices().is_empty(),
+        "a complete pool has no missing members"
+    );
+
+    let single = mount();
+    assert_eq!(
+        names(&m, "/"),
+        names(&single, "/"),
+        "the pool lists the same root entries as the single-device fixture"
+    );
+    for path in [
+        "/small.txt",
+        "/pattern.bin",
+        "/dir/nested/deep/leaf.txt",
+        "/dir/one.txt",
+        "/naïve-café.txt",
+        "/compressed/zlib.txt",
+        "/compressed/lzo.txt",
+        "/compressed/zstd.txt",
+        "/subvol/inside.txt",
+        "/snap/inside.txt",
+    ] {
+        assert_eq!(
+            m.read_path(path).unwrap_or_else(|e| panic!("read {path}: {e}")),
+            single.read_path(path).unwrap_or_else(|e| panic!("single read {path}: {e}")),
+            "pool read of {path} differs from the single-device fixture"
+        );
+    }
+    assert_eq!(m.read_path("/small.txt").expect("read small"), b"hello btrfs");
+    assert_eq!(
+        m.read_path("/dir/nested/deep/leaf.txt").expect("read leaf"),
+        b"level three"
+    );
+
+    // A ranged read crossing extent and member boundaries returns the
+    // exact window the single fixture returns.
+    let target = m.resolve(b"/pattern.bin").expect("resolve");
+    let offset = 1024 * 1024 - 32 * 1024;
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = m.read_at(&target, offset, &mut buf).expect("read_at");
+    assert_eq!(n, buf.len());
+    let mut want = vec![0u8; 64 * 1024];
+    let single_target = single.resolve(b"/pattern.bin").expect("resolve");
+    let wn = single
+        .read_at(&single_target, offset, &mut want)
+        .expect("single read_at");
+    assert_eq!(wn, n);
+    assert_eq!(buf, want, "the ranged pool read differs from single");
+}
+
+/// `btrfs info`, `ls` and `cat` open the pool by naming every member
+/// with `--device`.
+#[test]
+fn the_cli_opens_a_multi_device_pool_for_info_ls_and_cat() {
+    let (a, b) = common::pool_fixture();
+    let info = run(
+        &["info", "{PATH}", "--device", "{PATH}"],
+        &[a.as_path(), b.as_path()],
+    );
+    assert!(
+        info.status.success(),
+        "btrfs info failed: {}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let out = String::from_utf8_lossy(&info.stdout);
+    assert!(out.contains("label            \"POOLTEST\""), "{out}");
+    assert!(out.contains("devices          2"), "{out}");
+    assert!(out.contains("total bytes      268435456"), "{out}");
+    assert!(out.contains("device 1"), "info does not name device 1: {out}");
+    assert!(out.contains("device 2"), "info does not name device 2: {out}");
+    assert!(
+        out.contains(&a.display().to_string()),
+        "info does not name the first member's path: {out}"
+    );
+    assert!(
+        out.contains(&b.display().to_string()),
+        "info does not name the second member's path: {out}"
+    );
+
+    let ls = run(
+        &["ls", "{PATH}", "/", "--device", "{PATH}"],
+        &[a.as_path(), b.as_path()],
+    );
+    assert!(
+        ls.status.success(),
+        "btrfs ls failed: {}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    let out = String::from_utf8_lossy(&ls.stdout);
+    for name in ["small.txt", "pattern.bin", "dir", "compressed", "subvol", "snap", "nocow"] {
+        assert!(out.contains(name), "btrfs ls omitted {name}: {out}");
+    }
+
+    let cat = run(
+        &["cat", "{PATH}", "/small.txt", "--device", "{PATH}"],
+        &[a.as_path(), b.as_path()],
+    );
+    assert!(
+        cat.status.success(),
+        "btrfs cat failed: {}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert_eq!(cat.stdout, b"hello btrfs");
+
+    let cat = run(
+        &["cat", "{PATH}", "/pattern.bin", "--device", "{PATH}"],
+        &[a.as_path(), b.as_path()],
+    );
+    assert!(
+        cat.status.success(),
+        "btrfs cat /pattern.bin failed: {}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert_eq!(
+        cat.stdout,
+        mount().read_path("/pattern.bin").expect("single read"),
+        "btrfs cat of the pool differs from the single device fixture"
+    );
+}
+
+/// A member is never silently skipped: opening the pool without every
+/// member is refused, and the error names the device that is missing.
+#[test]
+fn an_incomplete_pool_is_refused_naming_the_missing_device() {
+    let (a, _b) = common::pool_fixture();
+
+    let err = match Mount::open_pool(std::slice::from_ref(&a)) {
+        Ok(_) => panic!("Mount::open_pool opened a two-device pool given one member"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("missing device 2"),
+        "open_pool did not name the missing device: {err}"
+    );
+
+    let err = match Mount::open(&a, None) {
+        Ok(_) => panic!("Mount::open silently opened one member of a two-device pool"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("missing device 2"),
+        "Mount::open did not name the missing device: {err}"
+    );
+
+    let err = match Mount::open_pool_rw(std::slice::from_ref(&a)) {
+        Ok(_) => panic!("Mount::open_pool_rw opened one member of a two-device pool"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("missing device 2"),
+        "open_pool_rw did not name the missing device: {err}"
+    );
+
+    for args in [
+        vec!["info", "{PATH}"],
+        vec!["ls", "{PATH}", "/"],
+        vec!["cat", "{PATH}", "/small.txt"],
+    ] {
+        let out = run(&args, &[a.as_path()]);
+        assert!(
+            !out.status.success(),
+            "btrfs {} silently opened one member of a two-device pool",
+            args[0]
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("missing device 2"),
+            "btrfs {} did not name the missing device: {stderr}",
+            args[0]
+        );
+    }
+}
+
+/// An incomplete pool is readable only when the degraded read is
+/// explicitly requested, and only read-only.
+#[test]
+fn a_degraded_pool_reads_only_when_explicitly_requested() {
+    let (a, _b) = common::pool_fixture();
+    let single = mount();
+
+    let m = Mount::open_pool_degraded(std::slice::from_ref(&a))
+        .expect("Mount::open_pool_degraded with one RAID1 member");
+    assert_eq!(m.label(), "POOLTEST");
+    assert_eq!(m.devices().len(), 1);
+    assert_eq!(m.missing_devices(), &[2], "degraded reports device 2 missing");
+    assert_eq!(names(&m, "/"), names(&single, "/"));
+    assert_eq!(
+        m.read_path("/pattern.bin").expect("degraded read pattern"),
+        single.read_path("/pattern.bin").expect("single read pattern"),
+        "the degraded pool read differs from the single-device fixture"
+    );
+    assert_eq!(
+        m.read_path("/dir/nested/deep/leaf.txt").expect("degraded read leaf"),
+        b"level three"
+    );
+
+    let cat = run(&["cat", "{PATH}", "/pattern.bin", "--degraded"], &[a.as_path()]);
+    assert!(
+        cat.status.success(),
+        "btrfs cat --degraded failed: {}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert_eq!(
+        cat.stdout,
+        single.read_path("/pattern.bin").expect("single read pattern"),
+        "btrfs cat --degraded differs from the single-device fixture"
+    );
+
+    let err = match Mount::open_members(&[(a.clone(), None)], true, true) {
+        Ok(_) => panic!("a degraded pool was opened for writing"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("degraded") && err.contains("read-only"),
+        "a writable degraded pool was not refused clearly: {err}"
+    );
+
+    let write = run(
+        &["write", "{PATH}", "/small.txt", "--rw", "--degraded"],
+        &[a.as_path()],
+    );
+    assert!(
+        !write.status.success(),
+        "btrfs write --rw --degraded opened a degraded pool for writing"
+    );
+    let stderr = String::from_utf8_lossy(&write.stderr);
+    assert!(
+        stderr.contains("degraded") && stderr.contains("read-only"),
+        "btrfs write did not refuse a degraded writable pool clearly: {stderr}"
+    );
+}
+
+/// The single-device image keeps its output and single-device path: no
+/// member lines are added, and its info, ls and cat still read it.
+#[test]
+fn a_single_device_image_keeps_its_cli_output_and_path() {
+    let image = fixture();
+    let m = mount();
+    assert_eq!(m.devices().len(), 1);
+    assert!(m.missing_devices().is_empty());
+
+    let info = run(&["info", "{PATH}"], &[image.as_path()]);
+    assert!(info.status.success(), "btrfs info failed");
+    let out = String::from_utf8_lossy(&info.stdout);
+    assert!(out.contains("label            \"WINTEST\""), "{out}");
+    assert!(out.contains("devices          1"), "{out}");
+    assert!(
+        !out.contains("device 1"),
+        "single-device info gained a member line: {out}"
+    );
+    assert!(
+        !out.contains("missing device"),
+        "single-device info reports a missing device: {out}"
+    );
+
+    let cat = run(&["cat", "{PATH}", "/small.txt"], &[image.as_path()]);
+    assert!(cat.status.success(), "btrfs cat failed");
+    assert_eq!(cat.stdout, b"hello btrfs");
+}

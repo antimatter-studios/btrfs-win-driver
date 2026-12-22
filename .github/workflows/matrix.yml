@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: btrfs-matrix-images
-          path: btrfs-images/btrfs-content.img
+          path: btrfs-images/*.img
           if-no-files-found: error
           retention-days: 3
 
@@ -261,7 +261,7 @@ jobs:
 
       - name: every scenario executed
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 31
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 35
 
       - name: uninstall it silently, and check nothing is left behind
         if: inputs.installer != ''
