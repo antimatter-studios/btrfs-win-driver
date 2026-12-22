@@ -64,6 +64,14 @@ and tested against real filesystems. First release pending.
   is refused at the open, not later by Windows' lazy writer; a
   timestamp update there, or on a read-only mount, is refused as
   read-only.
+- **Multi-device pools** open by naming every member with `--device PATH`,
+  across `info`, `ls`, `cat`, `write`, `create`, `truncate`, `rename`,
+  `delete` and `mount`. Pools are read-only by default, like single-device
+  images; `--rw` writes through rust-fs-btrfs's pool handle and flushes
+  every member. A member missing from the set is refused naming the
+  device that is missing, and `--degraded` opens an incomplete pool
+  read-only through the reader's degraded read. `btrfs info` lists each
+  member's device id, path, size and UUID.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` declare a
   probe window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
   mounts on a free drive letter (read-only by default) and releases it when
@@ -75,23 +83,28 @@ Not yet:
   subvolume.** Writing an existing file in a writable non-default
   subvolume works, but other changes there are refused as read-only and
   an explicit timestamp update there is refused as unsupported.
-- **Multi-device pools** (RAID across several disks) open only through the
-  reader's API, not the CLI or the mount.
 - **Synology and other md/LVM disks** need the md/LVM layer first.
 
 ## Usage
 
 ```
-btrfs info  <image> [--part N]           # label, UUID, sizes, checksum, devices
-btrfs ls    <image> [path] [--part N]    # one directory, crossing into subvolumes
-btrfs cat   <image> <path> [--part N]    # a regular file's bytes, to stdout
-btrfs write <image> <path> [--offset N] [--part N] < bytes   # write, grow or COW
-btrfs create <image> <path> [--part N]   # create an empty regular file
-btrfs truncate <image> <path> <size> [--part N]   # shorten or extend
-btrfs rename <image> <from> <to> [--replace] [--part N]   # rename
-btrfs delete <image> <path> [--part N]    # delete a file or empty dir
-btrfs mount <image> --drive X: [--part N] [--rw]
+btrfs info  <image> [--device IMAGE]... [--degraded] [--part N]           # label, UUID, sizes, checksum, devices
+btrfs ls    <image> [path] [--device IMAGE]... [--degraded] [--part N]    # one directory, crossing into subvolumes
+btrfs cat   <image> <path> [--device IMAGE]... [--degraded] [--part N]    # a regular file's bytes, to stdout
+btrfs write <image> <path> [--offset N] [--device IMAGE]... [--degraded] [--part N] < bytes   # write, grow or COW
+btrfs create <image> <path> [--device IMAGE]... [--degraded] [--part N]   # create an empty regular file
+btrfs truncate <image> <path> <size> [--device IMAGE]... [--degraded] [--part N]   # shorten or extend
+btrfs rename <image> <from> <to> [--replace] [--device IMAGE]... [--degraded] [--part N]   # rename
+btrfs delete <image> <path> [--device IMAGE]... [--degraded] [--part N]    # delete a file or empty dir
+btrfs mount <image> [--device IMAGE]... [--degraded] --drive X: [--part N] [--rw]
 ```
+
+For a multi-device pool, repeat `--device PATH` for every other member;
+members are told apart by their own superblocks, so order does not matter.
+Without `--device` a member of a multi-device pool is refused, naming the
+device that is missing. `--degraded` opens an incomplete pool read-only
+through the reader's degraded read; it is refused with `--rw`. A pool is
+read-only unless `--rw` is given, just like a single-device image.
 
 `mount` needs Windows with WinFsp installed and a build with
 `--features mount`. It blocks until Ctrl-C, which unmounts. With `--rw`
@@ -133,11 +146,13 @@ Three layers, all in CI:
 | unit and text checks | `cargo test` | the code, and the workflows read as text |
 | the read paths | `cargo test --features fixtures` | a Btrfs image `mkfs.btrfs` made and the Linux kernel populated |
 | the writes | `scripts/oracle-write.sh` | that image after the driver's writes: `btrfs check`, and the kernel reading the file back |
-| the mount | `test-matrix.json` through fs-windows-test-harness | that image, mounted through WinFsp on a Windows runner, read-only and with `--rw` |
+| the pool reads and writes | `cargo test --features fixtures`, `scripts/oracle-pool.sh` | the two-device RAID1 pool fixture against the kernel mount and `btrfs check` on both members |
+| the mount | `test-matrix.json` through fs-windows-test-harness | that image and the pool, mounted through WinFsp on a Windows runner, read-only and with `--rw` |
 
-The image is built by `scripts/build-fixtures.sh` (Linux, root, btrfs-progs):
-inline, empty, multi-extent, compressed and `nodatacow` files, a 200-entry
-directory, symlinks, a non-ASCII name, a subvolume and a read-only snapshot. An image
+The images are built by `scripts/build-fixtures.sh` (Linux, root, btrfs-progs):
+a single-device image and a two-device RAID1 pool, each with inline, empty,
+multi-extent, compressed and `nodatacow` files, a 200-entry directory,
+symlinks, a non-ASCII name, a subvolume and a read-only snapshot. An image
 this repository built itself would share the driver's reading of the format,
 so the oracle is the kernel's own writes. A fixture test with no image fails
 rather than skipping; both the fixture job and the matrix hold their runs to a

@@ -57,11 +57,13 @@
 //! subvolume's files are refused as read-only.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fs_btrfs::inode::Inode;
 use fs_btrfs::subvol::{PathTarget, EMPTY_SUBVOL_DIR_OBJECTID};
+use fs_btrfs::superblock::{read_superblock, Superblock};
 use fs_btrfs::Filesystem;
 use fs_core::{BlockDevice, BlockRead};
 use winfsp_fs_skeleton::device::{BlockSource, FileSource};
@@ -147,13 +149,32 @@ pub struct Child {
     pub subvolume: bool,
 }
 
+/// One member of a multi-device Btrfs pool, as its own superblock
+/// records it: the device id chunks refer to, the image path given on
+/// the command line, its size, and its device UUID.
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub devid: u64,
+    pub path: PathBuf,
+    pub total_bytes: u64,
+    pub uuid: [u8; 16],
+}
+
 /// An opened Btrfs volume.
 pub struct Mount {
     /// The volume, opened on its default subvolume's tree.
     pub fs: Filesystem,
-    /// The device under it, kept to flush after a write.
-    device: Arc<PartitionDevice>,
-    /// Original image path, kept for diagnostic messages.
+    /// The devices under it, kept to flush after a write: one for a
+    /// single-device volume, every member for a pool.
+    devices: Vec<Arc<PartitionDevice>>,
+    /// Each given member as its superblock records it.
+    members: Vec<DeviceInfo>,
+    /// Device ids the pool references that were not given, empty unless
+    /// the pool was opened with an explicit degraded read.
+    missing: Vec<u64>,
+    /// Whether the pool was opened with an explicit degraded read.
+    degraded: bool,
+    /// Original first image path, kept for diagnostic messages.
     #[allow(dead_code)]
     image: PathBuf,
 }
@@ -166,6 +187,11 @@ impl Mount {
     /// `Some(0)` is accepted as "no partition" because the auto-mount
     /// launcher passes `--part 0` unconditionally, through a fixed
     /// command line, for a disk with no partition table.
+    ///
+    /// A member of a multi-device pool is refused here naming the device
+    /// it is missing: open the whole pool with [`Mount::open_pool`] and
+    /// `--device`, or with [`Mount::open_pool_degraded`] for an explicit
+    /// read-only degraded mount.
     pub fn open(image: &Path, partition: Option<usize>) -> Result<Self> {
         Self::open_with(image, partition, false)
     }
@@ -188,7 +214,129 @@ impl Mount {
         Self::open_with(image, Some(n), false)
     }
 
-    fn open_with(image: &Path, partition: Option<usize>, writable: bool) -> Result<Self> {
+    /// Open a multi-device Btrfs pool read-only, given every member.
+    /// The devices are told apart by their own superblocks' device ids,
+    /// so order does not matter. An incomplete set is refused naming the
+    /// missing device.
+    pub fn open_pool(images: &[PathBuf]) -> Result<Self> {
+        Self::open_pool_members(images, false, false)
+    }
+
+    /// Open a multi-device pool with members missing, read-only, only
+    /// when the degraded read is explicitly requested. The reader refuses
+    /// the mount when any chunk cannot be read without the missing
+    /// members.
+    pub fn open_pool_degraded(images: &[PathBuf]) -> Result<Self> {
+        Self::open_pool_members(images, false, true)
+    }
+
+    /// Open a multi-device pool for writing, given every member.
+    pub fn open_pool_rw(images: &[PathBuf]) -> Result<Self> {
+        Self::open_pool_members(images, true, false)
+    }
+
+    fn open_pool_members(images: &[PathBuf], writable: bool, degraded: bool) -> Result<Self> {
+        let members: Vec<(PathBuf, Option<usize>)> =
+            images.iter().map(|p| (p.clone(), None)).collect();
+        Self::open_members(&members, writable, degraded)
+    }
+
+    /// Open one or more members of a Btrfs volume. One member with no
+    /// explicit degraded read keeps the single-device path exactly,
+    /// `partition` selecting a partition inside a whole-disk image;
+    /// several members, or any explicit degraded read, open through the
+    /// pool's reader. `writable` brings the write capability, and is
+    /// refused with `degraded`: rust-fs-btrfs cannot write a pool with
+    /// missing members, so a degraded pool is read-only.
+    pub fn open_members(
+        members: &[(PathBuf, Option<usize>)],
+        writable: bool,
+        degraded: bool,
+    ) -> Result<Self> {
+        if members.is_empty() {
+            bail!("a Btrfs pool needs at least one device");
+        }
+        if members.len() == 1 && !degraded {
+            return Self::open_with(&members[0].0, members[0].1, writable);
+        }
+        if writable && degraded {
+            bail!(
+                "a degraded Btrfs pool can only be mounted read-only; \
+                 rust-fs-btrfs cannot write a pool with missing members"
+            );
+        }
+        let mut devices = Vec::with_capacity(members.len());
+        let mut sbs: Vec<(PathBuf, Superblock)> = Vec::with_capacity(members.len());
+        for (path, partition) in members {
+            let (device, what) = Self::open_device(path, *partition, writable)
+                .with_context(|| format!("opening {}", path.display()))?;
+            let sb = read_sb(&device)
+                .map_err(|e| anyhow!("open Btrfs pool at {}{what}: {e}", path.display()))?;
+            sbs.push((path.clone(), sb));
+            devices.push(device);
+        }
+        let describe = members
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut missing = Vec::new();
+        // The reader distinguishes different filesystems and seed/sprout
+        // sets itself; only a set of members of one filesystem is
+        // checked here for a missing device, so the refusal names it.
+        let same_fs = sbs.iter().all(|(_, sb)| sb.fsid == sbs[0].1.fsid);
+        if same_fs {
+            let num_devices = sbs.iter().map(|(_, sb)| sb.num_devices).max().unwrap_or(1);
+            let given: BTreeSet<u64> = sbs.iter().map(|(_, sb)| sb.dev_item.devid).collect();
+            let (_, ids) = missing_from_sbs(&sbs, num_devices, &given);
+            if num_devices > 1 && (given.len() as u64) < num_devices && !degraded {
+                bail!(
+                    "open Btrfs pool at {describe}: {}",
+                    missing_pool_error(num_devices, &given, &ids)
+                );
+            }
+            missing = ids;
+        }
+        let read_devices: Vec<Arc<dyn BlockRead>> = devices
+            .iter()
+            .map(|d| d.clone() as Arc<dyn BlockRead>)
+            .collect();
+        let write_devices: Vec<Arc<dyn BlockDevice>> = devices
+            .iter()
+            .map(|d| d.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let mounted = if writable {
+            Filesystem::mount_pool_rw(write_devices)
+        } else if degraded {
+            Filesystem::mount_pool_degraded(read_devices)
+        } else {
+            Filesystem::mount_pool(read_devices)
+        };
+        let fs = mounted.map_err(|e| anyhow!("open Btrfs pool at {describe}: {e}"))?;
+        let infos = sbs
+            .iter()
+            .map(|(path, sb)| DeviceInfo {
+                devid: sb.dev_item.devid,
+                path: path.clone(),
+                total_bytes: sb.dev_item.total_bytes,
+                uuid: sb.dev_item.uuid,
+            })
+            .collect();
+        Ok(Self {
+            fs,
+            devices,
+            members: infos,
+            missing,
+            degraded,
+            image: members[0].0.clone(),
+        })
+    }
+
+    fn open_device(
+        image: &Path,
+        partition: Option<usize>,
+        writable: bool,
+    ) -> Result<(Arc<PartitionDevice>, String)> {
         let src: Arc<dyn BlockSource> = Arc::new(if writable {
             FileSource::open_rw(image)?
         } else {
@@ -201,12 +349,42 @@ impl Mount {
                 (base, len, format!(" partition {n} ({kind})"))
             }
         };
-        let device = Arc::new(PartitionDevice {
-            src,
-            base,
-            len,
-            writable,
-        });
+        Ok((
+            Arc::new(PartitionDevice {
+                src,
+                base,
+                len,
+                writable,
+            }),
+            what,
+        ))
+    }
+
+    fn open_with(image: &Path, partition: Option<usize>, writable: bool) -> Result<Self> {
+        let (device, what) = Self::open_device(image, partition, writable)?;
+        // A single image that belongs to a multi-device pool is refused
+        // here, naming the device ids it is missing, rather than asking
+        // the reader to read one disk of a pool as though it were the
+        // whole pool.
+        let mut info = None;
+        if let Ok(sb) = read_sb(&device) {
+            if sb.num_devices > 1 {
+                let given: BTreeSet<u64> = [sb.dev_item.devid].into_iter().collect();
+                let sbs = [(image.to_path_buf(), sb.clone())];
+                let (_, ids) = missing_from_sbs(&sbs, sb.num_devices, &given);
+                return Err(anyhow!(
+                    "open Btrfs at {}: {}",
+                    image.display(),
+                    missing_pool_error(sb.num_devices, &given, &ids)
+                ));
+            }
+            info = Some(DeviceInfo {
+                devid: sb.dev_item.devid,
+                path: image.to_path_buf(),
+                total_bytes: sb.dev_item.total_bytes,
+                uuid: sb.dev_item.uuid,
+            });
+        }
         // rust-fs-btrfs 0.12.0 deprecates the read-only opener for one
         // release: `BtrfsVolume::open` validates through the same mount
         // but only lends it, while the write path here needs to own the
@@ -226,11 +404,64 @@ impl Mount {
             };
             anyhow!("open Btrfs at {}{what}: {e}{hint}", image.display())
         })?;
+        let info = info.unwrap_or_else(|| {
+            let sb = fs.superblock();
+            DeviceInfo {
+                devid: sb.dev_item.devid,
+                path: image.to_path_buf(),
+                total_bytes: sb.dev_item.total_bytes,
+                uuid: sb.dev_item.uuid,
+            }
+        });
         Ok(Self {
             fs,
-            device,
+            devices: vec![device],
+            members: vec![info],
+            missing: Vec::new(),
+            degraded: false,
             image: image.to_path_buf(),
         })
+    }
+
+    /// Each given member of this volume, as its superblock records it.
+    pub fn devices(&self) -> &[DeviceInfo] {
+        &self.members
+    }
+
+    /// Device ids this pool references that were not given, empty unless
+    /// the mount was an explicit degraded read.
+    pub fn missing_devices(&self) -> &[u64] {
+        &self.missing
+    }
+
+    /// Whether the pool was opened with an explicit degraded read.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
+    /// Flush every given device after a write.
+    fn flush_devices(&self) -> fs_btrfs::Result<()> {
+        for device in &self.devices {
+            device
+                .flush()
+                .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Reopen the writable volume after a commit: the single-device
+    /// opener for one device, the pool's for several.
+    fn reopen_rw(devices: &[Arc<PartitionDevice>]) -> fs_btrfs::Result<Filesystem> {
+        if devices.len() == 1 {
+            Filesystem::mount_rw(devices[0].clone() as Arc<dyn BlockDevice>)
+        } else {
+            Filesystem::mount_pool_rw(
+                devices
+                    .iter()
+                    .map(|d| d.clone() as Arc<dyn BlockDevice>)
+                    .collect(),
+            )
+        }
     }
 
     /// Whether this mount accepts writes at all.
@@ -257,9 +488,7 @@ impl Mount {
             self.fs
                 .set_times(target.inode.ino, None, Some(unix_now()))?;
         }
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(n)
     }
 
@@ -291,9 +520,7 @@ impl Mount {
             }
             Ok(n)
         })?;
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(n)
     }
 
@@ -320,9 +547,7 @@ impl Mount {
             ));
         }
         self.in_tree(id, |fs| fs.set_times(target.inode.ino, atime, mtime))?;
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(())
     }
 
@@ -375,8 +600,7 @@ impl Mount {
                 // Reload even after a refused write: a refused handle
                 // changes nothing, and a handle left on a stale root
                 // would refuse the next read or write.
-                let device = self.device.clone();
-                self.fs = Filesystem::mount_rw(device as Arc<dyn BlockDevice>)?;
+                self.fs = Self::reopen_rw(&self.devices)?;
                 out
             }
         }
@@ -398,9 +622,7 @@ impl Mount {
             return Err(fs_btrfs::Error::NotAFile);
         }
         self.fs.truncate(target.inode.ino, size)?;
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(())
     }
 
@@ -443,9 +665,7 @@ impl Mount {
             new_parent.inode.ino,
             &new_name,
         )?;
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(())
     }
 
@@ -495,9 +715,7 @@ impl Mount {
         } else {
             self.fs.unlink(parent.inode.ino, &name)?;
         }
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(())
     }
 
@@ -586,9 +804,7 @@ impl Mount {
                 parent.inode.gid,
             )
         }?;
-        self.device
-            .flush()
-            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        self.flush_devices()?;
         Ok(made)
     }
 
@@ -750,6 +966,81 @@ impl Mount {
     pub fn run(self, mount_point: &str) -> Result<()> {
         run_impl(self, mount_point)
     }
+}
+
+/// Read a member's superblock.
+fn read_sb(device: &PartitionDevice) -> fs_btrfs::Result<Superblock> {
+    let (sb, _) = read_superblock(device)?;
+    Ok(sb)
+}
+
+/// The device ids the pool spans that were not given: the stripes the
+/// given superblocks' system chunk arrays name, or, if they name none
+/// beyond the given devices, the ids in `1..=num_devices` absent from
+/// `given`.
+fn missing_from_sbs(
+    sbs: &[(PathBuf, Superblock)],
+    num_devices: u64,
+    given: &BTreeSet<u64>,
+) -> (u64, Vec<u64>) {
+    let first_fsid = sbs.first().map(|(_, sb)| sb.fsid);
+    let mut referenced = BTreeSet::new();
+    for (_, sb) in sbs {
+        if Some(sb.fsid) != first_fsid {
+            continue;
+        }
+        if let Ok(map) = fs_btrfs::chunk::ChunkMap::bootstrap(sb) {
+            for chunk in map.chunks() {
+                for stripe in &chunk.stripes {
+                    referenced.insert(stripe.devid);
+                }
+            }
+        }
+    }
+    for id in given {
+        referenced.remove(id);
+    }
+    if referenced.is_empty() && (given.len() as u64) < num_devices {
+        for id in 1..=num_devices {
+            if !given.contains(&id) {
+                referenced.insert(id);
+            }
+        }
+    }
+    (num_devices, referenced.into_iter().collect())
+}
+
+/// The refusal of an incomplete pool, naming the missing device ids and
+/// saying how to supply them or ask for a read-only degraded mount.
+fn missing_pool_error(num_devices: u64, given: &BTreeSet<u64>, missing: &[u64]) -> String {
+    let provided = given.len();
+    let wording = if provided == 1 { "was" } else { "were" };
+    let devid_s = if provided == 1 { "devid" } else { "devids" };
+    let given_list = given
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let missing_part = match missing.len() {
+        0 => format!(
+            "{} member(s) are missing",
+            num_devices.saturating_sub(provided as u64)
+        ),
+        1 => format!("missing device {}", missing[0]),
+        _ => format!(
+            "missing devices {}",
+            missing
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!(
+        "this Btrfs pool spans {num_devices} devices and only {provided} {wording} given \
+         ({devid_s} {given_list}); {missing_part}; supply every member with --device PATH, \
+         or pass --degraded for a read-only degraded mount"
+    )
 }
 
 /// The current time as seconds since the Unix epoch and nanoseconds.
