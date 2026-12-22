@@ -859,7 +859,7 @@
         {
           "op": "verify-ls-pool",
           "path": "/",
-          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-count' '16'"
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-count' '16'"
         },
         {
           "op": "verify-cat-pool",
