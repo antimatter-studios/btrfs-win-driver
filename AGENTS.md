@@ -246,6 +246,19 @@ a fragment until it ships and a line of `CHANGELOG.md` after, never both.
 
 The independent oracles are Linux's: `mkfs.btrfs` and the kernel build the fixture, and `btrfs check` and a kernel mount judge what the driver writes (`scripts/oracle-write.sh`, in the `fixtures` job). A read that only agrees with the driver's own writes proves nothing.
 
-`main` merges through a merge queue, and `ci-ok` is the one required check: it
-needs every other job in `ci.yml` and accepts a skipped one only when the
-change was documentation alone (rust-fs-core's `scripts/code-changed.sh`).
+`main` merges through a merge queue. `.github-guard` declares what has to pass
+first, and branch protection holds `main` to these required checks:
+
+- `check (ubuntu-latest, no Windows features)`
+- `check (macos-latest, no Windows features)`
+- `check (windows, mount + service)`
+- `test against a real Btrfs filesystem`
+- `matrix / Btrfs image for the matrix`
+- `matrix / matrix (windows, WinFsp, test-matrix.json)`
+
+`ci-ok` is not one of them. It needs every other job in `ci.yml` and accepts a
+skipped one only when the change was documentation alone (rust-fs-core's
+`scripts/code-changed.sh`), so it is the check to read before merging: `changes`,
+which checks this guide and the changelog fragments, can be red while all six
+required checks pass. `tests/required_checks.rs` holds this list to
+`.github-guard`.

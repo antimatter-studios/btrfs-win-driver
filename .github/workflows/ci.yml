@@ -22,8 +22,8 @@ on:
   # Every pull request, whatever its base: a stacked one gets a run too.
   pull_request:
   # The merge queue's run: main plus the queued pull requests, the run that
-  # decides whether they land. The queue reads ci-ok only from a workflow
-  # that triggers here.
+  # decides whether they land. The queue reads the required checks only from
+  # a workflow that triggers here.
   merge_group:
 
 env:
@@ -390,10 +390,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/matrix.yml
-  # THE ONE REQUIRED CHECK. Branch protection names this job instead of each
-  # job above, so a job can be added, renamed or split without leaving a
-  # required check that never reports. It accepts a skipped job only when
-  # the change was documentation alone.
+  # EVERY JOB ABOVE IN ONE ANSWER, and not a required check: .github-guard and
+  # branch protection name the portable, fixtures, windows and matrix checks
+  # instead, so a red changes job shows here and does not block a merge. It
+  # accepts a skipped job only when the change was documentation alone.
+  # tests/required_checks.rs holds this comment to .github-guard.
   ci-ok:
     name: ci-ok
     if: always()
