@@ -20,10 +20,11 @@ the release.
 - [ ] A text file and a binary file open, and their hashes match the
       source (`Get-FileHash`).
 - [ ] Ending the mount (Ctrl-C in its window) releases the drive letter.
-- [ ] The **BtrfsWatcher** service is running after a reboot. (A Btrfs
-      partition does not yet mount on its own when plugged in: the
-      skeleton probes the first 4 KiB of a partition and the Btrfs magic
-      is 64 KiB in. Check this item once the skeleton reads further.)
+- [ ] The **BtrfsWatcher** service is running after a reboot, and a
+      plugged-in Btrfs disk mounts on its own on a drive letter
+      (read-only by default) and releases it when removed. (The probe
+      reads the 0x1_0048 bytes `BtrfsBackend::PROBE_BYTES` declares, so
+      the 64 KiB + 0x40 magic is seen.)
 - [ ] Uninstalling from **Settings > Apps** removes the drive-letter
       mounts, the service, the menu entry and the install folder.
 
