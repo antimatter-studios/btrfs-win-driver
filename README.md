@@ -179,3 +179,5 @@ both GPL-3.0. The repository carries the licence of the program it builds,
 as ext4-win-driver, xfs-win-driver and erofs-win-driver do. rust-fs-btrfs,
 the driver library underneath, is a separate project under its own MIT
 licence.
+
+<!-- probe for #38; never to be merged -->
