@@ -4,7 +4,8 @@
 # -Content (UTF-8, no BOM) at -Offset, flushes it through to the image and
 # unmounts. -Expect says what has to happen:
 #
-#   written  the open, the write and the flush all succeed.
+#   written  the open, the write and the flush all succeed, and Windows
+#            reports the file's last write time moved past where it was.
 #   refused  opening the file for writing fails, as it must on a read-only
 #            mount or for a file the driver cannot overwrite in place. A
 #            file that is not there at all is a failure, not a refusal.
@@ -37,6 +38,7 @@ $op = {
     if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
         throw "$target is not a file on the mount"
     }
+    $beforeWriteTime = (Get-Item -LiteralPath $target).LastWriteTimeUtc
     $bytes = New-Object System.Text.UTF8Encoding($false)
     $bytes = $bytes.GetBytes($Content)
     # A refusal has to come HERE, at the open: one that came later, from
@@ -66,6 +68,10 @@ $op = {
     } finally {
         $stream.Dispose()
     }
-    Write-Output "wrote $($bytes.Length) bytes to ${target} at $Offset"
+    $afterWriteTime = (Get-Item -LiteralPath $target).LastWriteTimeUtc
+    if ($afterWriteTime -le $beforeWriteTime) {
+        throw "the write left ${target}'s last write time at $($beforeWriteTime.ToString('o')), not moved past it"
+    }
+    Write-Output "wrote $($bytes.Length) bytes to ${target} at $Offset; last write time $($beforeWriteTime.ToString('o')) -> $($afterWriteTime.ToString('o'))"
 }.GetNewClosure()
 Invoke-WithMount -BinaryCmd $BinaryCmd -ReadyLine $ReadyLine -Drive $Drive -ScriptBlock $op

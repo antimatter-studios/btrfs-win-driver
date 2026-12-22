@@ -669,7 +669,7 @@
         }
       ]
     },
-    "win-mount-cat-link-to-small": {
+"win-mount-cat-link-to-small": {
       "status": "pending",
       "image": "btrfs-content.img",
       "_attempts": [],
@@ -733,6 +733,107 @@
         {
           "op": "win-cat-via-mount",
           "path": "/link-to-subvol",
+          "expect_content": "__none__",
+          "expect_size": "18",
+          "expect_sha256": "c9dad3d81682bcee14ce5d87d946c9d9d343be239e0e1fe0c2f40065cf7588ff",
+          "drive": "Z"
+        }
+      ]
+    },
+"rw-set-times": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, /small.txt's last write time is set from Windows through WinFsp's set_basic_info callback; mounted again read-only, Windows reports that timestamp and the content is unchanged.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-set-times-via-mount",
+          "path": "/small.txt",
+          "time": "2001-02-03T04:05:06Z",
+          "expect": "written",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-get-times-via-mount",
+          "path": "/small.txt",
+          "time": "2001-02-03T04:05:06Z",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/small.txt",
+          "expect_content": "__none__",
+          "expect_size": "11",
+          "expect_sha256": "1b631232c4e7ee78cbbe11b8cdafc4e230e32fed112dc4e4bb56502ec9526031",
+          "drive": "Z"
+        }
+      ]
+    },
+    "ro-mount-refuses-timestamps": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted without --rw, setting /small.txt's last write time from Windows is refused and the file is unchanged.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-set-times-via-mount",
+          "path": "/small.txt",
+          "time": "2001-02-03T04:05:06Z",
+          "expect": "refused",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/small.txt",
+          "expect_content": "__none__",
+          "expect_size": "11",
+          "expect_sha256": "1b631232c4e7ee78cbbe11b8cdafc4e230e32fed112dc4e4bb56502ec9526031",
+          "drive": "Z"
+        }
+      ]
+    },
+    "rw-set-times-snapshot-refused": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "Mounted with --rw, setting /snap/inside.txt's last write time, a file in the read-only snapshot not offered for writing, is refused and the snapshot is unchanged.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-set-times-via-mount",
+          "path": "/snap/inside.txt",
+          "time": "2001-02-03T04:05:06Z",
+          "expect": "refused",
+          "drive": "Z",
+          "extra": "--rw"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/snap/inside.txt",
           "expect_content": "__none__",
           "expect_size": "18",
           "expect_sha256": "c9dad3d81682bcee14ce5d87d946c9d9d343be239e0e1fe0c2f40065cf7588ff",

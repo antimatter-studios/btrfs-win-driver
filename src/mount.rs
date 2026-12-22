@@ -29,7 +29,10 @@
 //! within the default subvolume, replacing an existing name only when
 //! asked to, and [`Mount::delete`] removes a file or an empty directory
 //! from it, releasing the file's data extents in the same transaction.
-//! A file in a read-only subvolume or snapshot is still refused as
+//! A write moves the file's modification and change times to the write,
+//! and [`Mount::set_times`] sets an offered file's access and
+//! modification times (`set_basic_info` on Windows), moving its change
+//! time to now. A file in a read-only subvolume or snapshot is still refused as
 //! read-only, and creating, truncating, renaming and deleting in
 //! another subvolume are refused as read-only. Each refusal is the
 //! reader's, passed on, so the driver never claims a write the format
@@ -241,7 +244,7 @@ impl Mount {
     /// as read-only, because that tree's handle cannot write. The whole
     /// range is written or none of it.
     pub fn write_in_place(
-        &self,
+        &mut self,
         target: &PathTarget,
         offset: u64,
         data: &[u8],
@@ -250,6 +253,10 @@ impl Mount {
             return Err(fs_btrfs::Error::ReadOnly);
         }
         let n = self.fs.write_at(target.inode.ino, offset, data)?;
+        if n > 0 {
+            self.fs
+                .set_times(target.inode.ino, None, Some(unix_now()))?;
+        }
         self.device
             .flush()
             .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
@@ -276,11 +283,47 @@ impl Mount {
             return Err(fs_btrfs::Error::ReadOnly);
         }
         let id = self.subvolume_id(target)?;
-        let n = self.in_tree(id, |fs| fs.write(target.inode.ino, offset, data))?;
+        let update_times = id.is_none();
+        let n = self.in_tree(id, |fs| {
+            let n = fs.write(target.inode.ino, offset, data)?;
+            if n > 0 && update_times {
+                fs.set_times(target.inode.ino, None, Some(unix_now()))?;
+            }
+            Ok(n)
+        })?;
         self.device
             .flush()
             .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
         Ok(n)
+    }
+
+    /// Set the access and modification times of `target`; `None` leaves
+    /// that one as it is. The reader moves the inode's change time to
+    /// now. A read-only mount, a file not offered for writing, or a file
+    /// in a read-only subvolume is refused as read-only; a writable
+    /// non-default subvolume is refused by the reader, whose inode update
+    /// is only for the top-level subvolume. Everything is flushed to the
+    /// device before returning.
+    pub fn set_times(
+        &mut self,
+        target: &PathTarget,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> fs_btrfs::Result<()> {
+        if !self.can_write(target)? {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let id = self.subvolume_id(target)?;
+        if id.is_some() {
+            return Err(fs_btrfs::Error::UnsupportedFeature(
+                "timestamps of a file in a non-default subvolume are not written".into(),
+            ));
+        }
+        self.in_tree(id, |fs| fs.set_times(target.inode.ino, atime, mtime))?;
+        self.device
+            .flush()
+            .map_err(|e| fs_btrfs::Error::Io(e.to_string()))?;
+        Ok(())
     }
 
     /// The non-default subvolume `target` belongs to, or `None` when it
@@ -709,6 +752,14 @@ impl Mount {
     }
 }
 
+/// The current time as seconds since the Unix epoch and nanoseconds.
+fn unix_now() -> (i64, u32) {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_secs() as i64, d.subsec_nanos())
+}
+
 /// `dir` and `name` joined with one `/`.
 fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut out = dir.to_vec();
@@ -825,7 +876,7 @@ mod winfsp_adapter {
     /// driver, so opening or reading through one reaches its target.
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
-    use winfsp_fs_skeleton::translate::unix_to_filetime;
+    use winfsp_fs_skeleton::translate::{filetime_to_unix, unix_to_filetime};
 
     /// `\foo\bar` (UTF-16) to `/foo/bar` (UTF-8 bytes). Empty is the root.
     fn winpath_to_unix(name: &U16CStr) -> FspResult<Vec<u8>> {
@@ -1197,13 +1248,12 @@ mod winfsp_adapter {
             file_info: &mut FileInfo,
         ) -> FspResult<u32> {
             self.ensure_writable()?;
-            let target = context.lock_target();
-            let inode = &target.inode;
-            if inode.is_dir() {
+            let mut target = context.lock_target();
+            if target.inode.is_dir() {
                 return Err(STATUS_FILE_IS_A_DIRECTORY.into());
             }
             self.ensure_offered(&target)?;
-            let size = inode.size;
+            let size = target.inode.size;
             // Appending writes at the end of the file.
             let offset = if write_to_eof { size } else { offset };
             let mut len = buffer.len() as u64;
@@ -1211,7 +1261,7 @@ mod winfsp_adapter {
                 // Paging I/O never extends a file: clamp to its end, and
                 // a page wholly past it writes nothing.
                 if offset >= size {
-                    populate_file_info(inode, file_info, true);
+                    populate_file_info(&target.inode, file_info, true);
                     return Ok(0);
                 }
                 len = len.min(size - offset);
@@ -1219,6 +1269,8 @@ mod winfsp_adapter {
             let n = self
                 .with_mount_mut(|m| m.write(&target, offset, &buffer[..len as usize]))
                 .map_err(write_err_to_status)?;
+            let path = context.lock_path().clone();
+            *target = self.resolve(&path)?;
             populate_file_info(&target.inode, file_info, true);
             Ok(n as u32)
         }
@@ -1312,18 +1364,35 @@ mod winfsp_adapter {
             context: &Self::FileContext,
             _file_attributes: u32,
             _creation_time: u64,
-            _last_access_time: u64,
-            _last_write_time: u64,
+            last_access_time: u64,
+            last_write_time: u64,
             _last_change_time: u64,
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
-            // Timestamps and attributes are not written: the reader has no
-            // inode update. Accepted rather than refused on a file offered
-            // for writing, because Windows sets the write time after every
-            // write and a refusal there fails the write that already
-            // succeeded. Every other file is read-only, and says so.
-            let target = context.lock_target();
+            // The access and modification times are written to the inode,
+            // and its change time moves to now. Attributes, creation
+            // time and an explicit change time have no reader update and
+            // are not written; a zero FILETIME means unchanged. A
+            // read-only mount or a file not offered for writing is
+            // refused before anything is written.
+            let mut target = context.lock_target();
             self.ensure_offered(&target)?;
+            let atime = filetime_to_unix(last_access_time).map(|t| (t.secs, t.nsec));
+            let mtime = filetime_to_unix(last_write_time).map(|t| (t.secs, t.nsec));
+            let top_level = target.tree.is_none();
+            if atime.is_some() || mtime.is_some() {
+                // The reader's inode update writes only the top-level
+                // subvolume. A file in a writable non-default subvolume
+                // is accepted rather than refused: Windows sets the
+                // write time after every write, and a refusal there
+                // fails a write that already succeeded.
+                if top_level {
+                    self.with_mount_mut(|m| m.set_times(&target, atime, mtime))
+                        .map_err(write_err_to_status)?;
+                }
+                let path = context.lock_path().clone();
+                *target = self.resolve(&path)?;
+            }
             populate_file_info(&target.inode, file_info, true);
             Ok(())
         }

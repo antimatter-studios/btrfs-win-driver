@@ -33,7 +33,9 @@
 # /compressed/lzo.txt gone, /compressed/zlib.txt still decodes,
 # /empty.txt is "hello btrfs", /moved-dir and its contents are gone,
 # /subvol/inside.txt is the subvolume payload, and /snap/inside.txt is
-# still "inside a subvolume".
+# still "inside a subvolume". The kernel's own stat must also see
+# /nocow/data.bin's mtime and ctime move at the first in-place write,
+# and /pattern.bin's and /grown.txt's move with their writes.
 #
 # Needs Linux, root (the kernel mount), btrfs-progs and python3: CI's
 # fixtures job runs it. Ends with "oracle-write.sh: all checks passed".
@@ -65,6 +67,23 @@ cleanup() {
 trap cleanup EXIT
 cp "$image" "$copy"
 
+# The fixture's own timestamps, read through the kernel before the
+# driver writes anything, so an updated timestamp is a change the
+# kernel sees rather than a value the driver built into the fixture.
+if mount -o loop,ro "$copy" "$mnt"; then
+  python3 -I - "$mnt" >"$work/before" <<'PY' || fail "stat the fixture before the writes"
+import os, sys
+mnt = sys.argv[1]
+for path in ("nocow/data.bin", "pattern.bin"):
+    st = os.stat(f"{mnt}/{path}")
+    print(f"{path}\t{st.st_mtime_ns}\t{st.st_ctime_ns}")
+PY
+  umount "$mnt"
+else
+  fail "the kernel would not mount the image before the writes"
+fi
+baseline_start=$(date +%s)
+
 payload='written by the driver, read back by the kernel'
 offset=4090
 nocow_size=$((1024 * 1024))
@@ -81,6 +100,35 @@ if printf '%s' "$payload" | "$bin" write "$copy" /nocow/data.bin --offset "$offs
   ok "the driver overwrote /nocow/data.bin at $offset"
 else
   fail "the driver did not overwrite /nocow/data.bin: $(cat "$work/err")"
+fi
+
+if mount -o loop,ro "$copy" "$mnt"; then
+  if python3 -I - "$mnt" "$work/before" <<'PY'; then
+import os, sys
+
+mnt, before = sys.argv[1], sys.argv[2]
+baseline = {}
+with open(before) as f:
+    for line in f:
+        path, mtime, ctime = line.rstrip("\n").split("\t")
+        baseline[path] = (int(mtime), int(ctime))
+st = os.stat(f"{mnt}/nocow/data.bin")
+mtime, ctime = baseline["nocow/data.bin"]
+if st.st_mtime_ns <= mtime or st.st_ctime_ns <= ctime:
+    print(
+        "kernel stat: nocow/data.bin timestamps did not move: "
+        f"mtime {mtime} -> {st.st_mtime_ns}, ctime {ctime} -> {st.st_ctime_ns}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+    ok "the kernel reads /nocow/data.bin's mtime and ctime moved by the write"
+  else
+    fail "the in-place write did not move /nocow/data.bin's timestamps"
+  fi
+  umount "$mnt"
+else
+  fail "the kernel would not mount the image after the in-place write"
 fi
 
 if printf '%s' "$cow_payload" | "$bin" write "$copy" /pattern.bin --offset "$cow_offset" >/dev/null 2>"$work/err"; then
@@ -191,14 +239,20 @@ else
 fi
 
 if mount -o loop,ro "$copy" "$mnt"; then
-  if python3 -I - "$mnt" "$offset" "$payload" "$cow_offset" "$cow_payload" "$new_offset" "$new_payload" "$grow_payload" "$subvol_payload" <<'PY'; then
-import sys
+  if python3 -I - "$mnt" "$offset" "$payload" "$cow_offset" "$cow_payload" "$new_offset" "$new_payload" "$grow_payload" "$subvol_payload" "$work/before" "$baseline_start" <<'PY'; then
+import os, sys
 
 mnt = sys.argv[1]
 offset, payload = int(sys.argv[2]), sys.argv[3].encode()
 cow_offset, cow_payload = int(sys.argv[4]), sys.argv[5].encode()
 new_offset, new_payload, grow_payload = int(sys.argv[6]), sys.argv[7].encode(), sys.argv[8].encode()
 subvol_payload = sys.argv[9].encode()
+before, baseline_start = sys.argv[10], int(sys.argv[11])
+baseline = {}
+with open(before) as f:
+    for line in f:
+        path, mtime, ctime = line.rstrip("\n").split("\t")
+        baseline[path] = (int(mtime), int(ctime))
 
 def pattern(size):
     return b"".join(i.to_bytes(8, "little") for i in range(size // 8))
@@ -247,6 +301,26 @@ with open(f"{mnt}/subvol/inside.txt", "rb") as f:
 with open(f"{mnt}/snap/inside.txt", "rb") as f:
     if f.read() != b"inside a subvolume":
         bad.append("snap/inside.txt changed")
+st = os.stat(f"{mnt}/pattern.bin")
+mtime, ctime = baseline["pattern.bin"]
+if st.st_mtime_ns <= mtime or st.st_ctime_ns <= ctime:
+    bad.append(
+        "pattern.bin timestamps did not move: "
+        f"mtime {mtime} -> {st.st_mtime_ns}, ctime {ctime} -> {st.st_ctime_ns}"
+    )
+st = os.stat(f"{mnt}/nocow/data.bin")
+mtime, ctime = baseline["nocow/data.bin"]
+if st.st_mtime_ns <= mtime or st.st_ctime_ns <= ctime:
+    bad.append(
+        "nocow/data.bin timestamps did not move: "
+        f"mtime {mtime} -> {st.st_mtime_ns}, ctime {ctime} -> {st.st_ctime_ns}"
+    )
+st = os.stat(f"{mnt}/grown.txt")
+if st.st_mtime_ns < baseline_start * 1_000_000_000 or st.st_ctime_ns < baseline_start * 1_000_000_000:
+    bad.append(
+        "grown.txt timestamps are before the writes: "
+        f"mtime {st.st_mtime_ns}, ctime {st.st_ctime_ns}, start {baseline_start}"
+    )
 for b in bad:
     print(f"kernel read: {b}", file=sys.stderr)
 sys.exit(1 if bad else 0)
