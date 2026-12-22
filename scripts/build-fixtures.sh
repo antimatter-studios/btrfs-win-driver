@@ -91,10 +91,16 @@ printf 'level one' > "$MNT/dir/one.txt"
 mkdir -p "$MNT/manyentries"
 for i in $(seq 1 200); do printf 'e%s' "$i" > "$MNT/manyentries/entry-$i.txt"; done
 
-# A symlink, and one that dangles: a dangling target is a normal thing on
-# disk rather than an error.
+# Symlinks: to a file, to a directory, into a subvolume, to the nodatacow
+# file, and two that fail -- a dangling target is a normal thing on disk
+# rather than an error, and a relative target climbing above the volume root
+# must not resolve to somewhere else on the host.
 ln -s /small.txt "$MNT/link-to-small"
 ln -s /nowhere-at-all "$MNT/dangling-link"
+ln -s /dir "$MNT/link-to-dir"
+ln -s /subvol/inside.txt "$MNT/link-to-subvol"
+ln -s /nocow/data.bin "$MNT/link-to-nocow"
+ln -s ../../outside "$MNT/escaping-link"
 
 # A name that is not ASCII. Btrfs stores names as bytes.
 printf 'unicode name' > "$MNT/naïve-café.txt"

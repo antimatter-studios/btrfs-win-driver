@@ -451,3 +451,31 @@ fn deleting_a_non_empty_directory_another_subvolume_or_read_only_is_refused() {
         "a read-only mount deleted /small.txt"
     );
 }
+
+/// Following a symlink to the nodatacow file reaches a file the mount
+/// offers for writing on `--rw` and not on a read-only mount; the link
+/// entry itself is never offered for writing because it is not a file.
+#[test]
+fn a_symlink_to_a_nodatacow_file_follows_the_targets_write_offer() {
+    let scratch = Scratch::new("link-nocow");
+    {
+        let m = Mount::open(scratch.path(), None).expect("open read-only");
+        let target = m.resolve(b"/link-to-nocow").expect("resolve link");
+        assert!(target.inode.is_regular_file());
+        assert!(!m.offers_write(true, &target.inode));
+        assert!(!m.can_write(&target).expect("can_write"));
+        let root = m.children(b"/").expect("list /");
+        let link = root
+            .iter()
+            .find(|c| c.name == b"link-to-nocow")
+            .expect("link-to-nocow is listed");
+        assert!(link.inode.is_symlink());
+        assert!(!m.offers_write(true, &link.inode));
+    }
+    {
+        let m = scratch.open_rw();
+        let target = m.resolve(b"/link-to-nocow").expect("resolve link");
+        assert!(m.offers_write(true, &target.inode));
+        assert!(m.can_write(&target).expect("can_write"));
+    }
+}
