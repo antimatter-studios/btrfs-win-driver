@@ -222,6 +222,29 @@ jobs:
           Copy-Item $installed target\release\btrfs-host.exe -Force
           Write-Host "the matrix runs $installed"
 
+      # TWO DRIVERS ON ONE PC. A sibling's newest published installer goes on
+      # beside this one and comes off again, and the matrix below then mounts
+      # with what is left. After the matrix the sibling goes back, and must
+      # survive this driver's own uninstall.
+      - name: ext4-win-driver installs beside it, and leaves without taking it along
+        if: inputs.installer != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'antimatter-studios/ext4-win-driver'
+          $tag = gh release list --repo $repo --limit 1 --json tagName --jq '.[0].tagName'
+          if (-not $tag) { throw "$repo has no release" }
+          gh release download $tag --repo $repo --pattern '*-x64-Setup.exe' --dir sibling
+          if ($LASTEXITCODE -ne 0) { throw "could not download $repo $tag" }
+          $setup = (Get-ChildItem sibling\*-x64-Setup.exe).FullName
+          Write-Host "beside ext4-win-driver $tag, $((Get-FileHash $setup).Hash)"
+          $check = '..\winfsp-fs-skeleton\scripts\side-by-side.ps1'
+          & $check -Action Add -Setup $setup -StillWorks btrfs-win-driver, ext4-win-driver
+          & $check -Action Remove -Setup $setup -StillWorks btrfs-win-driver
+          Copy-Item "$env:ProgramFiles\btrfs-win-driver\btrfs.exe" target\release\btrfs.exe -Force
+
       - name: the host verifiers' btrfs runs with Git Bash path conversion off
         # The verifiers run `target/release/btrfs ls IMAGE /dir` from Git Bash,
         # which rewrites a POSIX-looking argument before a native program
@@ -261,7 +284,14 @@ jobs:
 
       - name: every scenario executed
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 35
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 36
+
+      - name: ext4-win-driver goes back beside it, before it is uninstalled
+        if: inputs.installer != ''
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem sibling\*-x64-Setup.exe).FullName
+          & ..\winfsp-fs-skeleton\scripts\side-by-side.ps1 -Action Add -Setup $setup -StillWorks btrfs-win-driver, ext4-win-driver
 
       - name: uninstall it silently, and check nothing is left behind
         if: inputs.installer != ''
@@ -270,6 +300,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $setup = (Get-ChildItem 'dist\btrfs-win-driver-*-x64-Setup.exe' | Select-Object -First 1).FullName
           installer\verify-uninstall.ps1 -SetupPath $setup
+
+      - name: ext4-win-driver still works once it is gone
+        if: inputs.installer != ''
+        shell: pwsh
+        run: ..\winfsp-fs-skeleton\scripts\side-by-side.ps1 -Action Check -StillWorks ext4-win-driver
 
       - name: upload matrix logs and diagnostics
         if: always()

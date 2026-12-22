@@ -669,7 +669,7 @@
         }
       ]
     },
-"win-mount-cat-link-to-small": {
+    "win-mount-cat-link-to-small": {
       "status": "pending",
       "image": "btrfs-content.img",
       "_attempts": [],
@@ -740,7 +740,7 @@
         }
       ]
     },
-"rw-set-times": {
+    "rw-set-times": {
       "status": "pending",
       "image": "btrfs-content.img",
       "_attempts": [],
@@ -841,7 +841,6 @@
         }
       ]
     },
-
     "pool-info-ls-cat": {
       "status": "pending",
       "image": "btrfs-pool-1.img",
@@ -979,6 +978,27 @@
           "expect_size": "1048576",
           "expect_sha256": "4c455944729590d1fcef3ab2dbc5cb7a283a360d1d8c0946206baddcf51020a9",
           "drive": "Z"
+        }
+      ]
+    },
+    "mount-volume-serial": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "The volume serial number Windows shows is the volume's own: the first eight digits of the UUID build-fixtures.sh gives mkfs (8b41f7c2-19d5-4e6a-b0f3-62ad95c07e1f), never a constant.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-serial-via-mount",
+          "drive": "S",
+          "expect_serial": "8B41-F7C2"
         }
       ]
     }

@@ -152,7 +152,7 @@ trap cleanup_single EXIT
 # 300 MiB: comfortably over mkfs.btrfs's minimum for a single device,
 # small enough to build in seconds and to hand between CI jobs.
 truncate -s 300M "$IMG"
-mkfs.btrfs -q -L WINTEST "$IMG"
+mkfs.btrfs -q -L WINTEST -U 8b41f7c2-19d5-4e6a-b0f3-62ad95c07e1f "$IMG"
 SINGLE_LOOP=$(losetup --find --show "$IMG")
 mount "$SINGLE_LOOP" "$MNT"
 populate "$MNT"

@@ -25,7 +25,7 @@ vars:
   # Pinned to a COMMIT, not a branch: v0.2.2 is the last tag, and the
   # probe window a backend asks for (FsBackend::PROBE_BYTES, #11, so
   # Btrfs's 64 KiB + 0x40 magic is reachable) is on main after it.
-  SKELETON_REF: 6038ea19fb5f123a47b636b78641d5096e6a9d1e
+  SKELETON_REF: c40f8d2cab032243d7dbee917a4f001dd69e0b25
   # The matrix runs through it, in CI as on a developer's Windows VM.
   HARNESS_URL: https://github.com/antimatter-studios/fs-windows-test-harness.git
   HARNESS_REF: v4.3.1
