@@ -991,6 +991,11 @@
           "op": "build-btrfs-image"
         },
         {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
           "op": "win-serial-via-mount",
           "drive": "S",
           "expect_serial": "8B41-F7C2"
