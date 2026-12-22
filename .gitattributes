@@ -5,3 +5,7 @@
 # encoding filter, which depends on libiconv knowing the "UTF-8-BOM"
 # alias (macOS's libiconv does not).
 *.ps1 text eol=crlf
+
+# Bash scripts keep LF: release.yml runs one from a Windows checkout, where
+# git may otherwise write CRLF, which breaks a line continuation.
+*.sh text eol=lf
