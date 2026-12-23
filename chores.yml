@@ -42,6 +42,8 @@ tasks:
     # Refuses to move a sibling with uncommitted work: a checkout is
     # destructive, and a task that also runs in CI must not eat
     # someone's afternoon when they run it locally.
+    # Each pin is also fetched by name: neither a clone nor a plain fetch
+    # brings a commit that no branch or tag holds any more.
     cmds:
       - |
         set -eu
@@ -56,6 +58,7 @@ tasks:
             if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
               echo "siblings: cloning $name at $ref"
               git clone --quiet "$url" "$dir"
+              git -C "$dir" fetch --quiet origin "$ref"
               git -C "$dir" checkout --quiet "$ref"
               continue
             fi
@@ -64,6 +67,7 @@ tasks:
               exit 1
             fi
             git -C "$dir" fetch --quiet --tags origin
+            git -C "$dir" fetch --quiet origin "$ref"
             if [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse "$ref^{commit}")" ]; then
               echo "siblings: $name already at $ref"
               continue
