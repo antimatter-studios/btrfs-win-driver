@@ -161,12 +161,7 @@ jobs:
       # Everything that needs no fixture. tests/mount_reads.rs requires the
       # `fixtures` feature, so it is not built here rather than skipped:
       # the fixtures job runs it.
-      #
-      # The token is for tests/kept_release_downloads.rs, whose fetch scripts
-      # ask the release API which version is the newest.
       - run: cargo test --locked --no-default-features
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   # A real Btrfs filesystem, made by mkfs.btrfs and populated by the kernel.
   #
@@ -219,8 +214,6 @@ jobs:
         env:
           BTRFS_TEST_IMAGE: ${{ github.workspace }}/.fixtures/btrfs-content.img
           BTRFS_TEST_POOL_DIR: ${{ github.workspace }}/.fixtures
-          # For tests/kept_release_downloads.rs, as in the portable job.
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p tmp/logs
