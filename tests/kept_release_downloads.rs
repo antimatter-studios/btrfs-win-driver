@@ -23,6 +23,10 @@ const FETCHES: [(&str, &str); 2] = [
 ];
 const LLVM_ACTION: &str = "KyleMayes/install-llvm-action";
 const CHORE_ACTION: &str = "antimatter-studios/rust-fs-core/.github/actions/install-chore@latest";
+/// rust-fs-core's workflow that installs chore once per platform, so that the
+/// action above keeps a copy for the branch the caller runs on.
+const CHORE_KEEPER: &str =
+    "antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest";
 
 const URL: &str = "https://github.com/o/r/releases/download/v1/tool.zip";
 const PUBLISHED: &str = "the published bytes\n";
@@ -523,5 +527,48 @@ fn every_job_gets_chore_from_the_family_installer() {
     assert!(
         files.iter().any(|(_, text)| text.contains(CHORE_ACTION)),
         "no workflow installs chore; the guard is looking in the wrong place"
+    );
+}
+
+/// Whether a job of `text` calls the family's keeper on every run: a job-level
+/// `if:` could leave it out of the runs on `main`.
+fn keeps_chore(text: &str) -> bool {
+    let calls = format!("    uses: {CHORE_KEEPER}");
+    jobs(text).iter().any(|job| {
+        job.lines().any(|line| line == calls) && !job.lines().any(|l| l.starts_with("    if:"))
+    })
+}
+
+#[test]
+fn a_job_that_keeps_chore_is_recognised() {
+    let job = format!("jobs:\n  chore:\n    name: chore\n    uses: {CHORE_KEEPER}\n");
+    assert!(keeps_chore(&job));
+    for other in [
+        job.replace("@latest", "@v0.7.1"),
+        job.replace("    uses:", "    # uses:"),
+        job.replace("    name: chore", "    if: ${{ false }}"),
+        format!("jobs:\n  chore:\n    steps:\n      - uses: {CHORE_ACTION}\n"),
+    ] {
+        assert!(!keeps_chore(&other), "{other}");
+    }
+}
+
+/// An outage of the release host is survived with the copy of chore a run on
+/// `main` kept: other branches cannot read each other's, and GitHub drops one
+/// unused for seven days. ci.yml runs on `main` only when something lands.
+#[test]
+fn main_keeps_chore_on_a_schedule() {
+    let files = workflow_files();
+    let (_, keeper) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("keep-downloads.yml"))
+        .expect("keep-downloads.yml");
+    assert!(
+        keeper.contains("schedule:") && keeper.contains("branches: [main]"),
+        "keep-downloads.yml must run on main and on a schedule"
+    );
+    assert!(
+        keeps_chore(keeper),
+        "no job in keep-downloads.yml calls {CHORE_KEEPER}, so main's copy of chore can expire"
     );
 }

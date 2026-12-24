@@ -1,5 +1,5 @@
-# Keeps a verified copy of every release download the installers are built from
-# on main, for when GitHub's release storage is down (#29).
+# Keeps a verified copy of every release download the installers are built from,
+# and of the chore that CI runs, on main, for when GitHub's release storage is down (#29).
 #
 # release.yml runs on tags, and a run on a tag can read the cache entries saved
 # on main but not those another tag's run saved. GitHub also drops an entry
@@ -83,3 +83,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-winfsp-msi.sh
+
+  # The chore ci.yml installs, on each platform it does so. install-chore keeps
+  # what it verified, and installs that when the release host is down. ci.yml
+  # saves a copy on main too, but runs there only when something lands.
+  chore:
+    name: chore
+    uses: antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest
