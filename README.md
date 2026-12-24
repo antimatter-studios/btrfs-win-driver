@@ -72,6 +72,16 @@ and tested against real filesystems. First release pending.
   device that is missing, and `--degraded` opens an incomplete pool
   read-only through the reader's degraded read. `btrfs info` lists each
   member's device id, path, size and UUID.
+- **Non-UTF-8 directory names are represented, never dropped.** A name
+  that is valid UTF-8 and does not start with `%btrfs-raw-` is listed and
+  opened unchanged. Every other name (a Btrfs name with bytes that are not
+  valid UTF-8, or a valid UTF-8 name already starting with that prefix) is
+  shown on Windows and by `btrfs ls` as `%btrfs-raw-` followed by every
+  stored byte in lowercase hexadecimal; opening that represented name on
+  the mount decodes it back to the stored bytes, so the entry is visible
+  and addressable. A represented name that would exceed Windows's 255
+  UTF-16-unit component limit is refused with an explicit error rather
+  than omitted.
 - **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` declare a
   probe window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
   mounts on a free drive letter (read-only by default) and releases it when
@@ -153,7 +163,7 @@ Three layers, all in CI:
 The images are built by `scripts/build-fixtures.sh` (Linux, root, btrfs-progs):
 a single-device image and a two-device RAID1 pool, each with inline, empty,
 multi-extent, compressed and `nodatacow` files, a 200-entry directory,
-symlinks, a non-ASCII name, a subvolume and a read-only snapshot. An image
+symlinks, a non-ASCII name, a non-UTF-8 name, a subvolume and a read-only snapshot. An image
 this repository built itself would share the driver's reading of the format,
 so the oracle is the kernel's own writes. A fixture test with no image fails
 rather than skipping; both the fixture job and the matrix hold their runs to a
