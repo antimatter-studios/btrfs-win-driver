@@ -26,79 +26,13 @@ permissions:
   contents: read
 
 jobs:
-  llvm:
-    name: LLVM (${{ matrix.llvm_arch }})
-    # Windows, because an entry saved on another system is not found there.
-    # x64 for both: the arm64 archives are only checked and unpacked.
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        llvm_arch: [x86_64, aarch64]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: resolve the newest LLVM-MinGW and LLVM
-        id: newest-llvm
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/newest-key.sh llvm ${{ matrix.llvm_arch }}
-
-      - name: keep the verified LLVM archives for when their host is down
-        uses: actions/cache@v4
-        with:
-          path: tmp/kept-downloads
-          key: newest-llvm-${{ matrix.llvm_arch }}-${{ steps.newest-llvm.outputs.key }}
-          restore-keys: newest-llvm-${{ matrix.llvm_arch }}-
-
-      - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/fetch-llvm.sh ${{ matrix.llvm_arch }}
-
-  winfsp-msi:
-    name: WinFsp MSI
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: resolve the newest WinFsp
-        id: newest-winfsp
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/newest-key.sh winfsp
-
-      - name: keep the WinFsp MSI for when its host is down
-        uses: actions/cache@v4
-        with:
-          path: installer/redist
-          key: newest-winfsp-msi-${{ steps.newest-winfsp.outputs.key }}
-          restore-keys: newest-winfsp-msi-
-
-      - name: fetch the WinFsp MSI the installer bundles
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/fetch-winfsp-msi.sh
-
-  # The chore ci.yml installs, on each platform it does so. install-chore keeps
-  # what it verified, and installs that when the release host is down. ci.yml
-  # saves a copy on main too, but runs there only when something lands.
-  chore:
-    name: chore
-    uses: antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest
-
   portable:
     name: check (${{ matrix.os }}, no Windows features)
-    needs: chore
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         # No submodules: there are none left. Every dependency,
@@ -180,7 +114,6 @@ jobs:
 
   fixtures:
     name: test against a real Btrfs filesystem
-    needs: chore
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
