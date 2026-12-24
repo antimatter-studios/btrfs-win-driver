@@ -90,3 +90,169 @@ jobs:
   chore:
     name: chore
     uses: antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest
+
+  portable:
+    name: check (${{ matrix.os }}, no Windows features)
+    needs: chore
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        # No submodules: there are none left. Every dependency,
+        # including the winfsp-rs fork, is a sibling checked out by
+        # `chore siblings` in the next step.
+        #
+        # winfsp-rs is needed on THIS runner too, despite being
+        # Windows-only. Cargo resolves every path dependency when it
+        # parses the manifest, including ones under
+        # `[target.'cfg(windows)'.dependencies]` that this target will
+        # never build, so without it the run dies before compiling
+        # anything:
+        #
+        #   error: failed to get `winfsp` as a dependency
+        #   Caused by: failed to read ../winfsp-rs/winfsp/Cargo.toml
+        #
+        # "It is Windows-only so Linux does not need it" is the
+        # intuition, and it is wrong: cargo needs the manifest to exist,
+        # not the code to compile.
+
+      # The family's one installer: the newest chore, checked against its
+      # release's own checksums, with a kept copy for an outage of the release
+      # host (#29). keep-downloads.yml keeps one on main.
+      - name: the release host answers 504
+        run: bash scripts/trial-outage.sh
+      - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+      - name: chore came from the kept copy
+        run: |
+          set -euo pipefail
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://release-assets.githubusercontent.com/)" = 504
+          chore --version
+          grep -c GET "$RUNNER_TEMP/outage.log"
+
+      - name: check out sibling repos
+        # The family repos are siblings, not submodules; the refs live
+        # in chores.yml so this reads them from there rather than
+        # restating them.
+        run: chore siblings
+
+      - name: the skeleton pin is merged or released
+        # A commit of an unmerged pull request builds until its branch moves,
+        # and then nothing keeps it (#45).
+        run: bash scripts/check-skeleton-pin.sh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # A value Windows tells drivers apart by, left over from the driver this
+      # one was copied from, passes every other test: it breaks only a PC
+      # that has both. The family's values are recorded in the skeleton.
+      - name: no identity value is a sibling driver's
+        run: python3 ../winfsp-fs-skeleton/scripts/check-identity.py .
+
+      - run: cargo check --locked --no-default-features
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      # Everything that needs no fixture. tests/mount_reads.rs requires the
+      # `fixtures` feature, so it is not built here rather than skipped:
+      # the fixtures job runs it.
+      - run: cargo test --locked --no-default-features
+
+  # A real Btrfs filesystem, made by mkfs.btrfs and populated by the kernel.
+  #
+  # The independent oracle: an image this repository built itself would
+  # share the driver's reading of the format, and the two would agree with
+  # each other while disagreeing with every real volume.
+  #
+  # It has to be Linux: mkfs.btrfs is Linux-only, and populating the image
+  # means loop-mounting it, which needs root.
+
+  fixtures:
+    name: test against a real Btrfs filesystem
+    needs: chore
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: the release host answers 504
+        run: bash scripts/trial-outage.sh
+      - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+      - name: chore came from the kept copy
+        run: |
+          set -euo pipefail
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://release-assets.githubusercontent.com/)" = 504
+          chore --version
+          grep -c GET "$RUNNER_TEMP/outage.log"
+
+      - name: check out sibling repos
+        run: chore siblings
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # btrfs-progs provides mkfs.btrfs and btrfs. Print the versions:
+      # which features mkfs turns on by default depends on them, so a
+      # failure that only happens here is worth being able to date.
+      - name: Install btrfs-progs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq btrfs-progs
+          mkfs.btrfs --version
+          uname -r
+
+      - name: Build the fixture
+        run: sudo scripts/build-fixtures.sh .fixtures
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: fixtures-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # BTRFS_TEST_IMAGE is explicit rather than relying on the .fixtures
+      # fallback, so a path change breaks loudly here.
+      - name: Run every test against it
+        env:
+          BTRFS_TEST_IMAGE: ${{ github.workspace }}/.fixtures/btrfs-content.img
+          BTRFS_TEST_POOL_DIR: ${{ github.workspace }}/.fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/logs
+          cargo test --locked --no-default-features --features fixtures 2>&1 | tee tmp/logs/fixtures-all.log
+          cargo test --locked --no-default-features --features fixtures --test mount_reads 2>&1 | tee tmp/logs/fixtures.log
+          cargo test --locked --no-default-features --features fixtures --test write_in_place 2>&1 | tee tmp/logs/fixtures-write.log
+
+      # A run that stops early reports no failures, so only a count tells it
+      # from a pass: every fixture test executed and passed.
+      - name: every fixture test executed
+        run: |
+          set -euo pipefail
+          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 20
+          bash scripts/matrix-floor.sh tmp/logs/fixtures-write.log 22
+
+      # The write tests above read back through the driver, so they prove
+      # only that it agrees with itself. These judges are independent of
+      # it: btrfs check on the image after the driver's writes, and the
+      # kernel mounting it and reading the file back.
+      - name: btrfs check and the kernel judge the driver's writes
+        run: |
+          set -euo pipefail
+          cargo build --locked --no-default-features --bin btrfs
+          sudo scripts/oracle-write.sh target/debug/btrfs .fixtures/btrfs-content.img
+          sudo scripts/oracle-pool.sh target/debug/btrfs .fixtures/btrfs-pool-1.img .fixtures/btrfs-pool-2.img
+
+  # The half that only exists on Windows, and the reason this file is
+  # worth its runtime.
