@@ -140,7 +140,7 @@ jobs:
 
       # The family's one installer: the newest chore, checked against its
       # release's own checksums, with a kept copy for an outage of the release
-      # host from the rust-fs-core release after v0.7.1 on (#29).
+      # host (#29). keep-downloads.yml keeps one on main.
       - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
 
       - name: check out sibling repos
