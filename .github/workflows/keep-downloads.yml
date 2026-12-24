@@ -26,6 +26,10 @@ permissions:
   contents: read
 
 jobs:
+  chore:
+    name: chore
+    uses: antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest
+
   portable:
     name: check (${{ matrix.os }}, no Windows features)
     runs-on: ${{ matrix.os }}
@@ -35,6 +39,8 @@ jobs:
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ea9ab32f58e127aa507adfcf17101d8408e4bb93
         # No submodules: there are none left. Every dependency,
         # including the winfsp-rs fork, is a sibling checked out by
         # `chore siblings` in the next step.
@@ -57,7 +63,102 @@ jobs:
       # release's own checksums, with a kept copy for an outage of the release
       # host (#29). keep-downloads.yml keeps one on main.
       - name: the release host answers 504
-        run: bash scripts/trial-outage.sh
+        run: |
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git show FETCH_HEAD:scripts/trial-outage.sh > "$RUNNER_TEMP/trial-outage.sh"
+          bash "$RUNNER_TEMP/trial-outage.sh"
+      - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+      - name: chore came from the kept copy
+        run: |
+          set -euo pipefail
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://release-assets.githubusercontent.com/)" = 504
+          chore --version
+          grep -c GET "$RUNNER_TEMP/outage.log"
+
+      - name: check out sibling repos
+        # The family repos are siblings, not submodules; the refs live
+        # in chores.yml so this reads them from there rather than
+        # restating them.
+        run: chore siblings
+
+      - name: the skeleton pin is merged or released
+        # A commit of an unmerged pull request builds until its branch moves,
+        # and then nothing keeps it (#45).
+        run: bash scripts/check-skeleton-pin.sh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # A value Windows tells drivers apart by, left over from the driver this
+      # one was copied from, passes every other test: it breaks only a PC
+      # that has both. The family's values are recorded in the skeleton.
+      - name: no identity value is a sibling driver's
+        run: python3 ../winfsp-fs-skeleton/scripts/check-identity.py .
+
+      - run: cargo check --locked --no-default-features
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      # Everything that needs no fixture. tests/mount_reads.rs requires the
+      # `fixtures` feature, so it is not built here rather than skipped:
+      # the fixtures job runs it.
+      - run: cargo test --locked --no-default-features
+
+  # A real Btrfs filesystem, made by mkfs.btrfs and populated by the kernel.
+  #
+  # The independent oracle: an image this repository built itself would
+  # share the driver's reading of the format, and the two would agree with
+  # each other while disagreeing with every real volume.
+  #
+  # It has to be Linux: mkfs.btrfs is Linux-only, and populating the image
+  # means loop-mounting it, which needs root.
+
+  portable-macos:
+    needs: chore
+    name: check (${{ matrix.os }}, no Windows features)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ea9ab32f58e127aa507adfcf17101d8408e4bb93
+        # No submodules: there are none left. Every dependency,
+        # including the winfsp-rs fork, is a sibling checked out by
+        # `chore siblings` in the next step.
+        #
+        # winfsp-rs is needed on THIS runner too, despite being
+        # Windows-only. Cargo resolves every path dependency when it
+        # parses the manifest, including ones under
+        # `[target.'cfg(windows)'.dependencies]` that this target will
+        # never build, so without it the run dies before compiling
+        # anything:
+        #
+        #   error: failed to get `winfsp` as a dependency
+        #   Caused by: failed to read ../winfsp-rs/winfsp/Cargo.toml
+        #
+        # "It is Windows-only so Linux does not need it" is the
+        # intuition, and it is wrong: cargo needs the manifest to exist,
+        # not the code to compile.
+
+      # The family's one installer: the newest chore, checked against its
+      # release's own checksums, with a kept copy for an outage of the release
+      # host (#29). keep-downloads.yml keeps one on main.
+      - name: the release host answers 504
+        run: |
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git show FETCH_HEAD:scripts/trial-outage.sh > "$RUNNER_TEMP/trial-outage.sh"
+          bash "$RUNNER_TEMP/trial-outage.sh"
       - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
       - name: chore came from the kept copy
         run: |
@@ -117,9 +218,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ea9ab32f58e127aa507adfcf17101d8408e4bb93
 
       - name: the release host answers 504
-        run: bash scripts/trial-outage.sh
+        run: |
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git show FETCH_HEAD:scripts/trial-outage.sh > "$RUNNER_TEMP/trial-outage.sh"
+          bash "$RUNNER_TEMP/trial-outage.sh"
       - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
       - name: chore came from the kept copy
         run: |
