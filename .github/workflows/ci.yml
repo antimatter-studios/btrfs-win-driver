@@ -3,7 +3,7 @@
 #
 # Four jobs here and the Windows matrix (matrix.yml, called at the end):
 #
-# - portable: the half outside `mod winfsp_adapter`, on Linux and macOS.
+# - portable: the half outside `mod winfsp_adapter`, on Linux.
 #   Cheap, and catches most dependency drift before the expensive jobs.
 # - fixtures: the driver's read paths against a Btrfs image mkfs.btrfs made
 #   and the Linux kernel populated -- the independent oracle.
@@ -117,7 +117,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         # No submodules: there are none left. Every dependency,

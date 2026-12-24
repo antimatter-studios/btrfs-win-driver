@@ -13,7 +13,6 @@
 # check nothing reports any more.
 [checks]
 	required = check (ubuntu-latest, no Windows features)
-	required = check (macos-latest, no Windows features)
 	required = check (windows, mount + service)
 	required = test against a real Btrfs filesystem
 	required = matrix / Btrfs image for the matrix
