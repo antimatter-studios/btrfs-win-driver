@@ -121,6 +121,7 @@ enum Cmd {
     /// Foreground auto-mount watcher (development).
     Watch,
     /// SCM service variant -- started by `sc start BtrfsWatcher`.
+    /// A build without the `service` feature returns an error.
     #[cfg(windows)]
     Service,
     /// Mount a volume on a drive letter through WinFsp, read-only unless
