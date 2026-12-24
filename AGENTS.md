@@ -250,7 +250,6 @@ The independent oracles are Linux's: `mkfs.btrfs` and the kernel build the fixtu
 first, and branch protection holds `main` to these required checks:
 
 - `check (ubuntu-latest, no Windows features)`
-- `check (macos-latest, no Windows features)`
 - `check (windows, mount + service)`
 - `test against a real Btrfs filesystem`
 - `matrix / Btrfs image for the matrix`
