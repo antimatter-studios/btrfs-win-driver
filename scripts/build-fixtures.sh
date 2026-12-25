@@ -109,6 +109,21 @@ PY
   # A name that is not ASCII. Btrfs stores names as bytes.
   printf 'unicode name' > "$mnt/naïve-café.txt"
 
+  # A directory holding a name with a byte that is not valid UTF-8. Linux
+  # and Btrfs allow it; Windows cannot be handed those bytes directly, so
+  # the driver's listing represents it deterministically instead of
+  # dropping it. It lives in its own directory so the kernel text oracle
+  # on the root listing keeps comparing ordinary names exactly.
+  mkdir -p "$mnt/raw-names"
+  python3 - "$mnt/raw-names" <<'INNER'
+import os, sys
+name = b"nonutf-\xff.txt"
+path = os.path.join(os.fsencode(sys.argv[1]), name)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+os.write(fd, b"non-utf8 content")
+os.close(fd)
+INNER
+
   # Compressed extents, one file per algorithm the kernel writes: zlib, lzo
   # and zstd each have their own decoder in the reader. The property on the
   # directory makes the kernel compress what is written into it; the content

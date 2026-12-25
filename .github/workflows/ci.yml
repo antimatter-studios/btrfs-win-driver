@@ -243,7 +243,7 @@ jobs:
       - name: every fixture test executed
         run: |
           set -euo pipefail
-          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 20
+          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 22
           bash scripts/matrix-floor.sh tmp/logs/fixtures-write.log 22
 
       # The write tests above read back through the driver, so they prove

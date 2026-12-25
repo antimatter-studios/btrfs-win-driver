@@ -54,6 +54,7 @@ fn the_root_lists_every_entry_and_nothing_else() {
         "naïve-café.txt",
         "nocow",
         "pattern.bin",
+        "raw-names",
         "small.txt",
         "snap",
         "subvol",
@@ -91,6 +92,60 @@ fn a_non_ascii_name_resolves() {
     assert_eq!(
         m.read_path("/naïve-café.txt").expect("read"),
         b"unicode name"
+    );
+}
+
+/// The non-UTF-8 fixture entry is returned by Mount::children as the bytes
+/// stored on disk, and resolves by those bytes.
+#[test]
+fn a_non_utf8_name_is_listed_through_children_and_readable() {
+    let m = mount();
+    let children = m.children(b"/raw-names").expect("list /raw-names");
+    assert_eq!(children.len(), 1, "the directory fixture holds one entry");
+    let child = children
+        .iter()
+        .find(|c| c.name == b"nonutf-\xff.txt")
+        .expect("the non-UTF-8 fixture entry is listed with its raw name bytes");
+    assert!(!child.subvolume);
+    let target = m
+        .resolve(b"/raw-names/nonutf-\xff.txt")
+        .expect("resolve raw bytes");
+    let mut buf = vec![0u8; 32];
+    let n = m.read_at(&target, 0, &mut buf).expect("read_at");
+    assert_eq!(&buf[..n], b"non-utf8 content");
+}
+
+/// `btrfs ls` prints a non-UTF-8 name with the documented representation,
+/// never a lossy replacement, and prints valid UTF-8 names unchanged.
+#[test]
+fn btrfs_ls_prints_a_non_utf8_name_unambiguously() {
+    let image = fixture();
+    let out = run(&["ls", "{PATH}", "/raw-names"], &[image.as_path()]);
+    assert!(
+        out.status.success(),
+        "btrfs ls failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("btrfs ls emits a UTF-8 representation");
+    let want = "%btrfs-raw-6e6f6e7574662dff2e747874";
+    assert!(
+        stdout.lines().any(|line| line.ends_with(want)),
+        "btrfs ls did not print the documented representation {want}: {stdout}"
+    );
+    assert!(
+        !stdout.contains('\u{fffd}'),
+        "btrfs ls printed a lossy replacement instead of the documented representation: {stdout}"
+    );
+    let root = run(&["ls", "{PATH}", "/"], &[image.as_path()]);
+    assert!(
+        root.status.success(),
+        "btrfs ls / failed: {}",
+        String::from_utf8_lossy(&root.stderr)
+    );
+    let root_out = String::from_utf8(root.stdout).expect("btrfs ls emits UTF-8");
+    assert!(
+        root_out.lines().any(|line| line.ends_with(" naïve-café.txt")),
+        "btrfs ls changed the valid UTF-8 name: {root_out}"
     );
 }
 

@@ -287,7 +287,7 @@ jobs:
 
       - name: every scenario executed
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 36
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 38
 
       - name: ext4-win-driver goes back beside it, before it is uninstalled
         if: inputs.installer != ''
