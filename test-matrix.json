@@ -33,12 +33,33 @@
         {
           "op": "verify-ls",
           "path": "/",
-          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow'"
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-name' 'raw-names'"
         },
         {
           "op": "verify-ls",
           "path": "/",
-          "expect_args": "'--expect-count' '16'"
+          "expect_args": "'--expect-count' '17'"
+        }
+      ]
+    },
+    "ro-list-raw-names": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "A directory holding a name with a non-UTF-8 byte: btrfs ls prints the documented reversible representation, never a lossy replacement or nothing.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "verify-ls",
+          "path": "/raw-names",
+          "expect_args": "'--expect-name' '%btrfs-raw-6e6f6e7574662dff2e747874'"
+        },
+        {
+          "op": "verify-ls",
+          "path": "/raw-names",
+          "expect_args": "'--expect-count' '1'"
         }
       ]
     },
@@ -243,8 +264,31 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
-          "expect_count": "18",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow",
+          "expect_count": "19",
+          "drive": "Z"
+        }
+      ]
+    },
+    "win-mount-ls-raw-names": {
+      "status": "pending",
+      "image": "btrfs-content.img",
+      "_attempts": [],
+      "_notes": "A directory holding a name with a non-UTF-8 byte, listed through a read-only WinFsp mount: the entry is visible under its documented representation and the UTF-8 names around it are unaffected.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-content.img",
+          "dest": "{vm.workdir}/btrfs-content.img"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/raw-names",
+          "expect_names_csv": ".,..,%btrfs-raw-6e6f6e7574662dff2e747874",
+          "expect_count": "3",
           "drive": "Z"
         }
       ]
@@ -536,8 +580,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,new.txt",
-          "expect_count": "19",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow,new.txt",
+          "expect_count": "20",
           "drive": "Z"
         }
       ]
@@ -566,8 +610,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow,renamed.txt",
-          "expect_count": "18",
+          "expect_names_csv": ".,..,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow,renamed.txt",
+          "expect_count": "19",
           "drive": "Z"
         },
         {
@@ -622,8 +666,8 @@
         {
           "op": "win-ls-via-mount",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
-          "expect_count": "18",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow",
+          "expect_count": "19",
           "drive": "Z"
         }
       ]
@@ -858,7 +902,7 @@
         {
           "op": "verify-ls-pool",
           "path": "/",
-          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-count' '16'"
+          "expect_args": "'--expect-name' 'small.txt' '--expect-name' 'empty.txt' '--expect-name' 'pattern.bin' '--expect-name' 'dir' '--expect-name' 'manyentries' '--expect-name' 'link-to-small' '--expect-name' 'dangling-link' '--expect-name' 'link-to-dir' '--expect-name' 'link-to-subvol' '--expect-name' 'link-to-nocow' '--expect-name' 'escaping-link' '--expect-name' 'naïve-café.txt' '--expect-name' 'compressed' '--expect-name' 'subvol' '--expect-name' 'snap' '--expect-name' 'nocow' '--expect-name' 'raw-names' '--expect-count' '17'"
         },
         {
           "op": "verify-cat-pool",
@@ -890,8 +934,8 @@
         {
           "op": "win-ls-via-mount-pool",
           "path": "/",
-          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,compressed,subvol,snap,nocow",
-          "expect_count": "18",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow",
+          "expect_count": "19",
           "drive": "Z"
         },
         {
