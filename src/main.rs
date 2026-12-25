@@ -219,8 +219,10 @@ fn cmd_ls(img: &ImgArg, path: &str) -> Result<()> {
         .map_err(|e| anyhow!("list {path}: {e}"))?;
     for c in children {
         // Names are bytes: Btrfs neither NUL-terminates them nor requires
-        // valid UTF-8.
-        let name = String::from_utf8_lossy(&c.name);
+        // valid UTF-8. Valid UTF-8 not starting with `%btrfs-raw-` prints
+        // unchanged; every other name prints as the documented reversible
+        // `%btrfs-raw-` plus lowercase hex representation.
+        let name = mount::represented_name(&c.name);
         let kind = if c.subvolume {
             "Subvolume".to_string()
         } else {

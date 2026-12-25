@@ -142,11 +142,80 @@ impl BlockDevice for PartitionDevice {
 /// crossed into another subvolume.
 pub struct Child {
     /// The name exactly as stored. Btrfs names are bytes with no
-    /// encoding rule; the WinFsp adapter skips one that is not UTF-8,
-    /// because Windows cannot be handed it.
+    /// encoding rule; the CLI and the WinFsp adapter show a name that is
+    /// not valid UTF-8 through [`represented_name`], because Windows
+    /// cannot be handed those bytes directly.
     pub name: Vec<u8>,
     pub inode: Inode,
     pub subvolume: bool,
+}
+
+/// The prefix that marks a directory entry name in its escaped form.
+pub const RAW_NAME_PREFIX: &str = "%btrfs-raw-";
+
+/// The documented Windows and CLI representation of a directory entry
+/// name. Valid UTF-8 that does not start with [`RAW_NAME_PREFIX`] is
+/// unchanged; every other name is [`RAW_NAME_PREFIX`] followed by every
+/// stored byte in lowercase hexadecimal. The encoding is reversible and
+/// collision-free, including for a valid UTF-8 name that already starts
+/// with the prefix: that name is escaped too, so its represented form
+/// always starts with the prefix followed by hex.
+pub fn represented_name(name: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(name) {
+        if !s.starts_with(RAW_NAME_PREFIX) {
+            return s.to_string();
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(RAW_NAME_PREFIX.len() + name.len() * 2);
+    out.push_str(RAW_NAME_PREFIX);
+    for byte in name {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decode one path component from its [`represented_name`] form back to
+/// the bytes Btrfs stores. `None` means the component starts with
+/// [`RAW_NAME_PREFIX`] but its suffix is not an even number of hex
+/// digits, so it cannot be a represented name.
+pub fn name_from_represented(component: &str) -> Option<Vec<u8>> {
+    let Some(hex) = component.strip_prefix(RAW_NAME_PREFIX) else {
+        return Some(component.as_bytes().to_vec());
+    };
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// A represented name for a Windows directory entry, or the reason it
+/// cannot be one: WinFsp's directory entry name field holds at most 255
+/// UTF-16 code units, and a longer representation would be refused
+/// rather than silently dropped.
+pub fn windows_listing_name(name: &[u8]) -> std::result::Result<String, String> {
+    let shown = represented_name(name);
+    let units = shown.encode_utf16().count();
+    if units > 255 {
+        return Err(format!(
+            "represented name {shown:?} needs {units} UTF-16 code units, over Windows's limit of 255"
+        ));
+    }
+    Ok(shown)
 }
 
 /// One member of a multi-device Btrfs pool, as its own superblock
@@ -1189,7 +1258,10 @@ mod winfsp_adapter {
 
     use winfsp_fs_skeleton::translate::{filetime_to_unix, unix_to_filetime};
 
-    /// `\foo\bar` (UTF-16) to `/foo/bar` (UTF-8 bytes). Empty is the root.
+    /// `\foo\bar` (UTF-16) to `/foo/bar` (bytes), decoding each
+    /// component from its [`super::represented_name`] form. Empty is the
+    /// root. A component that starts with `%btrfs-raw-` but is not valid
+    /// hex, or decodes to a slash or NUL, is refused.
     fn winpath_to_unix(name: &U16CStr) -> FspResult<Vec<u8>> {
         let s = name
             .to_string()
@@ -1197,7 +1269,20 @@ mod winfsp_adapter {
         if s.is_empty() {
             return Ok(b"/".to_vec());
         }
-        Ok(s.replace('\\', "/").into_bytes())
+        let invalid = || winfsp::FspError::from(STATUS_OBJECT_NAME_INVALID);
+        let mut out = Vec::new();
+        for part in s.split('\\').filter(|p| !p.is_empty()) {
+            let raw = super::name_from_represented(part).ok_or_else(invalid)?;
+            if raw.contains(&b'/') || raw.contains(&0) {
+                return Err(invalid());
+            }
+            out.push(b'/');
+            out.extend_from_slice(&raw);
+        }
+        if out.is_empty() {
+            out.push(b'/');
+        }
+        Ok(out)
     }
 
     /// Every entry is read-only except a file this mount offers for
@@ -1489,27 +1574,27 @@ mod winfsp_adapter {
             let dir_writable = self
                 .with_mount(|m| m.can_write(&target))
                 .map_err(err_to_status)?;
-            let mut named: Vec<(String, Inode, bool)> = children
-                .into_iter()
-                .filter_map(|c| {
-                    let writable = if !dir_writable {
-                        false
-                    } else if !c.subvolume {
-                        true
-                    } else {
-                        let child_path = super::join(&path, &c.name);
-                        self.with_mount(|m| {
-                            m.resolve(&child_path)
-                                .ok()
-                                .map(|t| m.can_write(&t).unwrap_or(false))
-                                .unwrap_or(false)
-                        })
-                    };
-                    String::from_utf8(c.name)
-                        .ok()
-                        .map(|n| (n, c.inode, writable))
-                })
-                .collect();
+            let mut named: Vec<(String, Inode, bool)> = Vec::with_capacity(children.len());
+            for c in children {
+                let writable = if !dir_writable {
+                    false
+                } else if !c.subvolume {
+                    true
+                } else {
+                    let child_path = super::join(&path, &c.name);
+                    self.with_mount(|m| {
+                        m.resolve(&child_path)
+                            .ok()
+                            .map(|t| m.can_write(&t).unwrap_or(false))
+                            .unwrap_or(false)
+                    })
+                };
+                // A name that cannot be represented in a Windows entry
+                // is an explicit error, never silently omitted.
+                let shown = super::windows_listing_name(&c.name)
+                    .map_err(|_| winfsp::FspError::from(STATUS_OBJECT_NAME_INVALID))?;
+                named.push((shown, c.inode, writable));
+            }
             named.sort_by(|a, b| a.0.cmp(&b.0));
 
             let resume_after = marker.inner_as_cstr().map(|m| m.to_string_lossy());
@@ -1525,7 +1610,7 @@ mod winfsp_adapter {
                 let writable = self.with_mount(|m| m.offers_write(*tree_writable, inode));
                 populate_file_info(inode, dir_info.file_info_mut(), writable);
                 if dir_info.set_name(name.as_str()).is_err() {
-                    continue;
+                    return Err(STATUS_OBJECT_NAME_INVALID.into());
                 }
                 if !dir_info.append_to_buffer(buffer, &mut cursor) {
                     break;
@@ -1772,5 +1857,72 @@ mod winfsp_adapter {
         host.stop();
         host.unmount();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{name_from_represented, represented_name, windows_listing_name, RAW_NAME_PREFIX};
+
+    #[test]
+    fn valid_utf8_names_without_the_prefix_are_unchanged() {
+        for name in ["small.txt", "naïve-café.txt", "entry-1.txt"] {
+            assert_eq!(represented_name(name.as_bytes()), name);
+            assert_eq!(
+                name_from_represented(name),
+                Some(name.as_bytes().to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_names_round_trip_through_the_representation() {
+        for name in [
+            b"nonutf-\xff.txt".as_slice(),
+            b"\x80",
+            b"a\xc3\x28b",
+            b"\xf0\x9f\x92",
+        ] {
+            let shown = represented_name(name);
+            assert!(shown.starts_with(RAW_NAME_PREFIX), "{shown}");
+            assert!(shown[RAW_NAME_PREFIX.len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert_eq!(name_from_represented(&shown).as_deref(), Some(name));
+        }
+        assert_eq!(
+            represented_name(b"nonutf-\xff.txt"),
+            "%btrfs-raw-6e6f6e7574662dff2e747874"
+        );
+    }
+
+    #[test]
+    fn valid_utf8_names_starting_with_the_prefix_are_escaped_and_round_trip() {
+        let name = b"%btrfs-raw-not-hex.txt";
+        let shown = represented_name(name);
+        assert_ne!(shown.as_bytes(), name);
+        assert_eq!(name_from_represented(&shown).as_deref(), Some(name.as_slice()));
+    }
+
+    #[test]
+    fn malformed_hex_after_the_prefix_is_refused() {
+        for bad in [
+            "%btrfs-raw-0",
+            "%btrfs-raw-zz",
+            "%btrfs-raw-2d2",
+            "%btrfs-raw-é",
+        ] {
+            assert_eq!(name_from_represented(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_representation_over_windows_limit_is_an_explicit_error() {
+        let fits = vec![0xff; 122];
+        assert_eq!(windows_listing_name(&fits).expect("255 UTF-16 units fits").len(), 255);
+        let over = vec![0xff; 123];
+        let err = windows_listing_name(&over).expect_err("257 UTF-16 units is over the limit");
+        assert!(err.contains("257"), "{err}");
+        assert!(err.contains("255"), "{err}");
     }
 }
