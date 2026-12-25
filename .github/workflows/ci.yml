@@ -204,14 +204,17 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # btrfs-progs provides mkfs.btrfs and btrfs. Print the versions:
-      # which features mkfs turns on by default depends on them, so a
-      # failure that only happens here is worth being able to date.
-      - name: Install btrfs-progs
+      # btrfs-progs provides mkfs.btrfs and btrfs; mdadm and lvm2 build
+      # the md RAID and LVM fixtures. Print the versions: which features
+      # mkfs turns on by default depends on them, so a failure that only
+      # happens here is worth being able to date.
+      - name: Install btrfs-progs, mdadm and lvm2
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq btrfs-progs
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq btrfs-progs mdadm lvm2
           mkfs.btrfs --version
+          mdadm --version 2>&1
+          lvm version
           uname -r
 
       - name: Build the fixture

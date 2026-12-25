@@ -36,14 +36,19 @@ pub fn mount() -> Mount {
     Mount::open(&fixture(), None).expect("Mount::open on the Btrfs fixture")
 }
 
-/// The two member images of the RAID1 pool fixture:
-/// `BTRFS_TEST_POOL_DIR` if set (CI sets it), else `.fixtures`.
-/// Panics unless both images exist.
-pub fn pool_fixture() -> (PathBuf, PathBuf) {
-    let dir = match std::env::var("BTRFS_TEST_POOL_DIR") {
+/// The directory holding the built fixtures: `BTRFS_TEST_POOL_DIR` if set
+/// (CI sets it), else `.fixtures`.
+fn fixture_dir() -> PathBuf {
+    match std::env::var("BTRFS_TEST_POOL_DIR") {
         Ok(explicit) => PathBuf::from(explicit),
         Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".fixtures"),
-    };
+    }
+}
+
+/// The two member images of the RAID1 pool fixture. Panics unless both
+/// images exist.
+pub fn pool_fixture() -> (PathBuf, PathBuf) {
+    let dir = fixture_dir();
     let a = dir.join("btrfs-pool-1.img");
     let b = dir.join("btrfs-pool-2.img");
     for path in [&a, &b] {
@@ -56,6 +61,34 @@ pub fn pool_fixture() -> (PathBuf, PathBuf) {
         );
     }
     (a, b)
+}
+
+/// The first member of the Linux md RAID1 fixture. Panics when it does
+/// not exist.
+pub fn md_fixture() -> PathBuf {
+    let path = fixture_dir().join("btrfs-md-1.img");
+    assert!(
+        path.exists(),
+        "no md RAID Btrfs fixture at {}. Build it on Linux with \
+         `sudo scripts/build-fixtures.sh` (needs mdadm, mkfs.btrfs and root), \
+         or set BTRFS_TEST_POOL_DIR.",
+        path.display()
+    );
+    path
+}
+
+/// The disk image holding the LVM physical volume, volume group and
+/// logical volume with Btrfs. Panics when it does not exist.
+pub fn lvm_fixture() -> PathBuf {
+    let path = fixture_dir().join("btrfs-lvm.img");
+    assert!(
+        path.exists(),
+        "no LVM Btrfs fixture at {}. Build it on Linux with \
+         `sudo scripts/build-fixtures.sh` (needs lvm2, mkfs.btrfs and root), \
+         or set BTRFS_TEST_POOL_DIR.",
+        path.display()
+    );
+    path
 }
 
 /// The pool fixture, opened read-only through the driver's pool path.
