@@ -96,6 +96,9 @@ running a newer WinFsp don't get downgraded.
 - Installs `btrfs.exe`, `Mount-Btrfs.ps1`, and `LICENSE.txt` into
   `%ProgramFiles%\btrfs-win-driver\`.
 - Appends the install dir to the **system** `PATH`.
+- Registers the `btrfs-mount` WinFsp launcher class. Only SYSTEM and
+  Built-in Administrators can start, stop or query its instances; normal
+  users run `btrfs mount` directly.
 - Adds Explorer right-click "Mount as btrfs" on `.img` files (via
   `HKCR\SystemFileAssociations\.img\shell\MountAsBtrfs` — non-destructive;
   the built-in Disk Management "Mount" verb keeps working for VHD/ISO).

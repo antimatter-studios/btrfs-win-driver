@@ -1221,20 +1221,31 @@ mod winfsp_adapter {
     //! the GPL-3.0 winfsp-rs crate, which is why this repository, like the
     //! program it builds, is GPL-3.0-or-later (rust-fs-btrfs underneath stays MIT).
 
-    use anyhow::{anyhow, Context, Result};
+    use anyhow::{anyhow, bail, Context, Result};
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use widestring::U16CStr;
+    use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{
-        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
-        STATUS_INVALID_DEVICE_REQUEST, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
-        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-        STATUS_OBJECT_PATH_NOT_FOUND,
+        LocalFree, HLOCAL, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE,
+        STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST, STATUS_MEDIA_WRITE_PROTECTED,
+        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{GetSecurityDescriptorLength, PSECURITY_DESCRIPTOR};
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_DATA,
     };
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     // WideNameInfo is the trait that gives DirInfo its reset, set_name,
     // append_to_buffer and finalize_buffer.
     use winfsp::constants::FspCleanupFlags;
@@ -1371,6 +1382,110 @@ mod winfsp_adapter {
         }
     }
 
+    /// Security descriptor returned for every path: SYSTEM and
+    /// administrators have full access, and every other user can only read
+    /// and traverse.
+    const MOUNT_SECURITY_SDDL: &str =
+        "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;WD)";
+
+    /// Expand the generic file rights in `sddl` into the explicit file
+    /// rights they stand for. WinFsp checks access against the descriptor
+    /// without applying the file-object generic mapping, so an ACE carrying
+    /// `GA` or `GRGX` matches no specific right a file open asks for and
+    /// the open is refused. The policy above stays in its readable generic
+    /// spelling; the binary handed to WinFsp holds the explicit masks.
+    fn explicit_file_rights(sddl: &str) -> String {
+        sddl.replace("(A;;GA;;;", "(A;;FA;;;")
+            .replace("(A;;GRGX;;;", "(A;;FRFX;;;")
+    }
+
+    /// Parse an SDDL string into its self-relative binary security
+    /// descriptor, copied before the Windows allocation is freed.
+    fn read_sddl(sddl: &str) -> Result<Vec<u8>> {
+        let sddl = explicit_file_rights(sddl);
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut size = 0u32;
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                Some(&mut size),
+            )?;
+        }
+        if descriptor.0.is_null() {
+            bail!("SDDL parsing returned a null security descriptor");
+        }
+        let len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(descriptor.0 as *const u8, len) }.to_vec();
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        Ok(bytes)
+    }
+
+    /// The DLL name for the target architecture, matching WinFsp's layout.
+    #[cfg(target_arch = "x86_64")]
+    const WINFSP_DLL: &str = "winfsp-x64.dll";
+    #[cfg(target_arch = "x86")]
+    const WINFSP_DLL: &str = "winfsp-x86.dll";
+    #[cfg(target_arch = "aarch64")]
+    const WINFSP_DLL: &str = "winfsp-a64.dll";
+
+    /// WinFsp's installation directory from the registry, trying the
+    /// 32-bit view first as WinFsp's installer writes it there.
+    fn winfsp_install_dir() -> Result<PathBuf> {
+        for subkey in [w!("SOFTWARE\\WOW6432Node\\WinFsp"), w!("SOFTWARE\\WinFsp")] {
+            let mut path = [0u16; 512];
+            let mut size = (path.len() * std::mem::size_of::<u16>()) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    subkey,
+                    w!("InstallDir"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(path.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            };
+            if status.is_err() {
+                continue;
+            }
+            let mut units = (size as usize) / std::mem::size_of::<u16>();
+            while units > 0 && path[units - 1] == 0 {
+                units -= 1;
+            }
+            let dir = String::from_utf16(&path[..units])
+                .context("WinFsp InstallDir is not valid UTF-16")?;
+            if !dir.is_empty() {
+                return Ok(PathBuf::from(dir));
+            }
+        }
+        bail!("WinFsp's InstallDir was not found in the registry")
+    }
+
+    /// Load WinFsp's DLL by its full registered path before `winfsp_init`
+    /// runs, so the bare-name load finds the already-loaded module instead
+    /// of searching the current directory or `PATH`.
+    fn preload_winfsp() -> Result<()> {
+        let dir = winfsp_install_dir()?;
+        let dll = dir.join("bin").join(WINFSP_DLL);
+        let wide = HSTRING::from(dll.as_os_str());
+        unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map(|_| ())
+        .map_err(|e| anyhow!("loading {}: {e}", dll.display()))
+    }
+
     pub struct BtrfsContext {
         /// A committed write moves the trees this mount reads, so the
         /// mount sits behind a lock: reads take it shared and committed
@@ -1379,6 +1494,8 @@ mod winfsp_adapter {
         label: String,
         totals: (u64, u64),
         read_only: bool,
+        /// Returned for every path by `get_security_by_name`.
+        security_descriptor: Vec<u8>,
     }
 
     impl BtrfsContext {
@@ -1427,13 +1544,25 @@ mod winfsp_adapter {
         fn get_security_by_name(
             &self,
             file_name: &U16CStr,
-            _security_descriptor: Option<&mut [c_void]>,
+            security_descriptor: Option<&mut [c_void]>,
             _resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> FspResult<FileSecurity> {
             let target = self.resolve(&winpath_to_unix(file_name)?)?;
+            let size = self.security_descriptor.len() as u64;
+            if let Some(buffer) = security_descriptor {
+                if (buffer.len() as u64) >= size {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.security_descriptor.as_ptr(),
+                            buffer.as_mut_ptr() as *mut u8,
+                            self.security_descriptor.len(),
+                        );
+                    }
+                }
+            }
             Ok(FileSecurity {
                 reparse: false,
-                sz_security_descriptor: 0,
+                sz_security_descriptor: size,
                 attributes: file_attributes(&target.inode, self.offered(&target)),
             })
         }
@@ -1809,6 +1938,7 @@ mod winfsp_adapter {
     /// empty directory) and block until Ctrl-C. Read-only unless the
     /// mount was opened with [`Mount::open_rw`].
     pub fn run(mount: Mount, mount_point: &str) -> Result<()> {
+        preload_winfsp()?;
         let _init = winfsp::winfsp_init().context("WinFsp not installed?")?;
 
         let sector = mount.fs.superblock().sectorsize.min(4096) as u16;
@@ -1818,6 +1948,8 @@ mod winfsp_adapter {
             read_only,
             label: mount.label(),
             totals: mount.volume_totals(),
+            security_descriptor: read_sddl(MOUNT_SECURITY_SDDL)
+                .context("building the mount security descriptor")?,
             mount: Mutex::new(mount),
         };
 
