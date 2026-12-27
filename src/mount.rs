@@ -1388,9 +1388,21 @@ mod winfsp_adapter {
     const MOUNT_SECURITY_SDDL: &str =
         "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;WD)";
 
+    /// Expand the generic file rights in `sddl` into the explicit file
+    /// rights they stand for. WinFsp checks access against the descriptor
+    /// without applying the file-object generic mapping, so an ACE carrying
+    /// `GA` or `GRGX` matches no specific right a file open asks for and
+    /// the open is refused. The policy above stays in its readable generic
+    /// spelling; the binary handed to WinFsp holds the explicit masks.
+    fn explicit_file_rights(sddl: &str) -> String {
+        sddl.replace("(A;;GA;;;", "(A;;FA;;;")
+            .replace("(A;;GRGX;;;", "(A;;FRFX;;;")
+    }
+
     /// Parse an SDDL string into its self-relative binary security
     /// descriptor, copied before the Windows allocation is freed.
     fn read_sddl(sddl: &str) -> Result<Vec<u8>> {
+        let sddl = explicit_file_rights(sddl);
         let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let mut size = 0u32;
