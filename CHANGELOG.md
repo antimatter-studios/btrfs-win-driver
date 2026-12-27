@@ -8,6 +8,45 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-27
+
+### Changed
+
+- **The installer bundles the newest WinFsp release.** It is resolved when
+  the installer is built, and its checksum and signature are verified.
+
+### Fixed
+
+- **The winget manifests carry the published v0.1.0 installers' SHA-256 hashes.** `winget/installer.yaml` no longer holds placeholder hashes, so the manifests name the real published `Setup.exe` assets.
+
+- **A corrupt GPT no longer overflows the partition parser.** An entry array
+  past the last addressable byte is an error naming its LBA, where a release
+  build could accept a table elsewhere on the disk.
+- **`btrfs service` fails in a build without the `service` feature.** It printed
+  a hint and exited 0 with nothing mounted.
+
+- **Directory entries with non-UTF-8 names are represented rather than
+  silently dropped.** A non-UTF-8 name is shown on Windows mounts and by
+  `btrfs ls` as `%btrfs-raw-` followed by its bytes in lowercase
+  hexadecimal, and opening that represented name decodes it back to the
+  stored bytes; valid UTF-8 names not starting with the prefix are
+  unchanged, while one that does start with it is escaped too. A directory
+  entry whose represented name exceeds Windows's 255 UTF-16-unit limit,
+  or that WinFsp refuses, now fails the listing explicitly instead of
+  being omitted.
+
+### Security
+
+- **The installer's WinFsp launcher class is limited to SYSTEM and
+  Administrators.** Other local users can no longer start, stop or query
+  the launcher's mounts.
+- **WinFsp is loaded from its registered installation directory before
+  initialization.** The mount resolves the full DLL path from the registry
+  instead of searching the current directory or `PATH` by bare name.
+- **Mounted volumes report a security descriptor.** SYSTEM and
+  Administrators have full access, other users can read and traverse, and
+  writes on a `--rw` mount are limited to Administrators and SYSTEM.
+
 ## [0.1.0] — 2026-12-22
 
 ### Added

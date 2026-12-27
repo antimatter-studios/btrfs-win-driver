@@ -1,6 +1,6 @@
 [package]
 name = "btrfs-win-driver"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # GPL-3.0-or-later, inherited from what the executable links: `winfsp-fs-skeleton`
 # always and, with `mount`, the WinFsp Rust bindings (`winfsp`,

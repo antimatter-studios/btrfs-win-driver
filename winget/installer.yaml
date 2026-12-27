@@ -1,8 +1,9 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
-# The hashes are the published v0.1.0 Setup.exe assets: the first version is
-# submitted by hand, and every later version by release.yml's winget job.
+# The hashes are refreshed from the published v0.1.1 Setup.exe assets after
+# publication, as with v0.1.0; the first version was submitted by hand, and
+# every later version by release.yml's winget job.
 PackageIdentifier: AntimatterStudios.btrfs-win-driver
-PackageVersion: 0.1.0
+PackageVersion: 0.1.1
 InstallerType: burn
 Scope: machine
 InstallModes:
@@ -12,10 +13,10 @@ InstallModes:
 UpgradeBehavior: install
 Installers:
   - Architecture: arm64
-    InstallerUrl: https://github.com/antimatter-studios/btrfs-win-driver/releases/download/v0.1.0/btrfs-win-driver-0.1.0-arm64-Setup.exe
+    InstallerUrl: https://github.com/antimatter-studios/btrfs-win-driver/releases/download/v0.1.1/btrfs-win-driver-0.1.1-arm64-Setup.exe
     InstallerSha256: 4065930e415abda342016111d4e5c7885a0641df8598b83ea8c25fcf5375f76e
   - Architecture: x64
-    InstallerUrl: https://github.com/antimatter-studios/btrfs-win-driver/releases/download/v0.1.0/btrfs-win-driver-0.1.0-x64-Setup.exe
+    InstallerUrl: https://github.com/antimatter-studios/btrfs-win-driver/releases/download/v0.1.1/btrfs-win-driver-0.1.1-x64-Setup.exe
     InstallerSha256: 59f53d960b44f07ae79daa0b333e57051d73eaca78629cdb3575e7b778e64e01
 ManifestType: installer
 ManifestVersion: 1.6.0
