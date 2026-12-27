@@ -20,7 +20,7 @@ This repository supplies the Btrfs part: the superblock probe, the WinFsp
 ## Status
 
 Read-only by default, with in-place overwrites of `nodatacow` files on request,
-and tested against real filesystems. First release pending.
+and tested against real filesystems. Released as a pre-release: [v0.1.1](https://github.com/antimatter-studios/btrfs-win-driver/releases/tag/v0.1.1).
 
 - `btrfs info`, `ls` and `cat` read an image or device from the command line,
   on Windows, Linux or macOS.
@@ -185,6 +185,7 @@ and `fs-windows-test-harness.toml`.
 The latest releases; every change, with the reasoning behind it, is in
 [CHANGELOG.md](CHANGELOG.md).
 
+- [v0.1.1](https://github.com/antimatter-studios/btrfs-win-driver/releases/tag/v0.1.1): security hardening, non-UTF-8 name representation and the winget hashes, a pre-release.
 - [v0.1.0](https://github.com/antimatter-studios/btrfs-win-driver/releases/tag/v0.1.0): the first release, a pre-release.
 
 ## Licence
