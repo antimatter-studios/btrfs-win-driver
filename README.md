@@ -125,6 +125,11 @@ refuses. `<image>` may be a
 raw device: `\\.\PhysicalDrive2`, `\\.\X:` and `\\?\STORAGE#Disk#...` are read
 with sector-aligned I/O, so 4Kn drives work.
 
+A mounted volume reports a security descriptor that gives SYSTEM and
+Administrators full access and every other user read and traverse access,
+so writes on a `--rw` mount are limited to Administrators and SYSTEM. The
+automatic mount is read-only by default.
+
 ## Install
 
 Run the `btrfs-win-driver-<ver>-<arch>-Setup.exe` from
@@ -132,7 +137,8 @@ Run the `btrfs-win-driver-<ver>-<arch>-Setup.exe` from
 (`x64` or `arm64`). It is not on winget yet.
 The installer chains WinFsp if it is missing, puts `btrfs.exe` and
 `Mount-Btrfs.ps1` in `C:\Program Files\btrfs-win-driver\`, and adds a
-**Mount as btrfs** verb to `.img` files in Explorer.
+**Mount as btrfs** verb to `.img` files in Explorer. Its WinFsp launcher
+class can be started, stopped or queried only by SYSTEM and Administrators.
 
 ## Build
 
