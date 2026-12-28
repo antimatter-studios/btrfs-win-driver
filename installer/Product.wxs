@@ -234,7 +234,7 @@
         <RegistryKey Root="HKCR" Key="SystemFileAssociations\.img\shell\MountAsBtrfs\command">
           <RegistryValue
               Type="string"
-              Value="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot; &quot;%1&quot;"
+              Value="&quot;[WindowsFolder]System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot; &quot;%1&quot;"
               KeyPath="yes" />
         </RegistryKey>
       </Component>
@@ -255,8 +255,8 @@
             Id="MountImgShortcut"
             Name="Mount btrfs image..."
             Description="Pick a Btrfs .img file and mount it as a Windows drive letter."
-            Target="powershell.exe"
-            Arguments="-NoExit -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot;"
+            Target="[WindowsFolder]System32\WindowsPowerShell\v1.0\powershell.exe"
+            Arguments="-NoProfile -NoExit -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot;"
             WorkingDirectory="INSTALLFOLDER"
             Icon="btrfsIcon.exe"
             IconIndex="0" />

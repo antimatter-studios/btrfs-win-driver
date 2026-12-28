@@ -82,6 +82,16 @@ struct PartitionDevice {
 }
 
 impl PartitionDevice {
+    /// The absolute offset in the underlying source, refusing an overflow.
+    fn absolute(&self, offset: u64) -> fs_core::Result<u64> {
+        self.base.checked_add(offset).ok_or_else(|| {
+            fs_core::Error::Custom(format!(
+                "partition offset overflows u64: {} + {offset}",
+                self.base
+            ))
+        })
+    }
+
     /// `offset..offset+want` inside the partition, or the short read that
     /// says how far it got.
     fn bound(&self, offset: u64, want: usize) -> fs_core::Result<()> {
@@ -106,8 +116,9 @@ impl PartitionDevice {
 impl BlockRead for PartitionDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
         self.bound(offset, buf.len())?;
+        let absolute = self.absolute(offset)?;
         self.src
-            .read_at(self.base + offset, buf)
+            .read_at(absolute, buf)
             .map_err(fs_core::Error::Io)
     }
 
@@ -123,8 +134,9 @@ impl BlockDevice for PartitionDevice {
         }
         // A write past the partition's end would land in the next one.
         self.bound(offset, buf.len())?;
+        let absolute = self.absolute(offset)?;
         self.src
-            .write_at(self.base + offset, buf)
+            .write_at(absolute, buf)
             .map_err(fs_core::Error::Io)
     }
 
@@ -1172,11 +1184,25 @@ fn partition_extent(src: &dyn BlockSource, image: &Path, n: usize) -> Result<(u6
         bail!("--part {n} out of range (1..={})", parts.len());
     }
     let p = &parts[n - 1];
-    let base = p.start_lba * 512;
-    let len = p.num_sectors * 512;
+    let sector_size = p.sector_size;
+    if sector_size == 0 || !sector_size.is_power_of_two() {
+        bail!("partition {n} has implausible logical sector size: {sector_size}");
+    }
+    let base = p.start_lba.checked_mul(sector_size).ok_or_else(|| {
+        anyhow!(
+            "partition {n} start offset overflows u64: {} * {sector_size}",
+            p.start_lba
+        )
+    })?;
+    let len = p.num_sectors.checked_mul(sector_size).ok_or_else(|| {
+        anyhow!(
+            "partition {n} length overflows u64: {} * {sector_size}",
+            p.num_sectors
+        )
+    })?;
     let end = base
         .checked_add(len)
-        .ok_or_else(|| anyhow!("partition geometry overflows u64"))?;
+        .ok_or_else(|| anyhow!("partition {n} geometry overflows u64"))?;
     if end > src.size() {
         bail!(
             "partition {n} extends past device end: {end} > {} bytes",
@@ -1994,7 +2020,191 @@ mod winfsp_adapter {
 
 #[cfg(test)]
 mod tests {
-    use super::{name_from_represented, represented_name, windows_listing_name, RAW_NAME_PREFIX};
+    use super::{
+        name_from_represented, partition_extent, represented_name, windows_listing_name,
+        PartitionDevice, RAW_NAME_PREFIX,
+    };
+    use fs_core::{BlockDevice, BlockRead};
+    use std::io;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use winfsp_fs_skeleton::device::BlockSource;
+
+    /// An in-memory block source with a chosen logical sector size,
+    /// recording the absolute offsets read and written.
+    struct MemSource {
+        data: Mutex<Vec<u8>>,
+        sector_size: u64,
+        read_offsets: Mutex<Vec<u64>>,
+        write_offsets: Mutex<Vec<u64>>,
+    }
+
+    impl MemSource {
+        fn new(data: Vec<u8>, sector_size: u64) -> Arc<Self> {
+            Arc::new(Self {
+                data: Mutex::new(data),
+                sector_size,
+                read_offsets: Mutex::new(Vec::new()),
+                write_offsets: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl BlockSource for MemSource {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.read_offsets.lock().unwrap().push(offset);
+            let data = self.data.lock().unwrap();
+            let start = usize::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset too large"))?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range too large"))?;
+            if end > data.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+            }
+            buf.copy_from_slice(&data[start..end]);
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.data.lock().unwrap().len() as u64
+        }
+
+        fn sector_size(&self) -> u64 {
+            self.sector_size
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.write_offsets.lock().unwrap().push(offset);
+            let mut data = self.data.lock().unwrap();
+            let start = usize::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset too large"))?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range too large"))?;
+            if end > data.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short write"));
+            }
+            data[start..end].copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    const GPT_LINUX_FS: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
+        0xE4,
+    ];
+
+    fn put_gpt_entry(
+        img: &mut [u8],
+        sector_size: usize,
+        start_lba: u64,
+        end_lba: u64,
+        entries_lba: u64,
+    ) {
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[446 + 4] = 0xEE;
+        let hdr = sector_size;
+        img[hdr..hdr + 8].copy_from_slice(b"EFI PART");
+        img[hdr + 12..hdr + 16].copy_from_slice(&92u32.to_le_bytes());
+        img[hdr + 72..hdr + 80].copy_from_slice(&entries_lba.to_le_bytes());
+        img[hdr + 80..hdr + 84].copy_from_slice(&1u32.to_le_bytes());
+        img[hdr + 84..hdr + 88].copy_from_slice(&128u32.to_le_bytes());
+        let arr = entries_lba as usize * sector_size;
+        img[arr..arr + 16].copy_from_slice(&GPT_LINUX_FS);
+        img[arr + 32..arr + 40].copy_from_slice(&start_lba.to_le_bytes());
+        img[arr + 40..arr + 48].copy_from_slice(&end_lba.to_le_bytes());
+    }
+
+    #[test]
+    fn a_4kn_gpt_partition_uses_its_sector_size_for_extent_and_reads_writes() {
+        const SECTOR: usize = 4096;
+        const START_LBA: u64 = 16;
+        const SECTORS: u64 = 8;
+        let mut data = vec![0u8; SECTOR * 64];
+        put_gpt_entry(
+            &mut data,
+            SECTOR,
+            START_LBA,
+            START_LBA + SECTORS - 1,
+            2,
+        );
+        let base = START_LBA * SECTOR as u64;
+        let len = SECTORS * SECTOR as u64;
+        let marker = b"4kn-marker";
+        data[base as usize + 32..base as usize + 32 + marker.len()].copy_from_slice(marker);
+        let src = MemSource::new(data, SECTOR as u64);
+
+        let (got_base, got_len, kind) = partition_extent(src.as_ref(), Path::new("4kn.img"), 1)
+            .expect("partition extent on a 4Kn GPT");
+        assert_eq!(got_base, base, "4Kn partition base must use 4096-byte sectors");
+        assert_eq!(got_len, len, "4Kn partition length must use 4096-byte sectors");
+        assert_eq!(kind, "GPT:linux");
+
+        let device = PartitionDevice {
+            src: src.clone(),
+            base: got_base,
+            len: got_len,
+            writable: true,
+        };
+        let mut buf = [0u8; 10];
+        device
+            .read_at(32, &mut buf)
+            .expect("read inside the 4Kn partition");
+        assert_eq!(&buf, marker);
+        assert_eq!(
+            *src.read_offsets.lock().unwrap().last().unwrap(),
+            base + 32,
+            "read_at must add the partition base to the relative offset"
+        );
+
+        device
+            .write_at(64, b"updated")
+            .expect("write inside the 4Kn partition");
+        assert_eq!(
+            *src.write_offsets.lock().unwrap().last().unwrap(),
+            base + 64,
+            "write_at must add the partition base to the relative offset"
+        );
+        let stored = src.data.lock().unwrap();
+        assert_eq!(
+            &stored[base as usize + 64..base as usize + 71],
+            b"updated"
+        );
+    }
+
+    #[test]
+    fn a_gpt_partition_with_an_unrepresentable_lba_is_refused_cleanly() {
+        const SECTOR: usize = 4096;
+        let mut data = vec![0u8; SECTOR * 4];
+        put_gpt_entry(&mut data, SECTOR, u64::MAX - 1, u64::MAX, 2);
+        let src = MemSource::new(data, SECTOR as u64);
+        let err = partition_extent(src.as_ref(), Path::new("huge-lba.img"), 1)
+            .expect_err("a partition offset past u64::MAX bytes must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("overflow"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn partition_device_offsets_do_not_overflow_silently() {
+        let src = MemSource::new(vec![0u8; 16], 512);
+        let device = PartitionDevice {
+            src,
+            base: u64::MAX - 4,
+            len: 16,
+            writable: true,
+        };
+        let mut buf = [0u8; 1];
+        assert!(
+            device.read_at(8, &mut buf).is_err(),
+            "base + offset overflow must be reported on read"
+        );
+        assert!(
+            device.write_at(8, &[1]).is_err(),
+            "base + offset overflow must be reported on write"
+        );
+    }
 
     #[test]
     fn valid_utf8_names_without_the_prefix_are_unchanged() {

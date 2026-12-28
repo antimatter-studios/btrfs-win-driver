@@ -19,6 +19,10 @@
 .PARAMETER Part
   1-indexed partition number for whole-disk images. Optional.
 
+.PARAMETER BtrfsExe
+  Explicit path to btrfs.exe for a development run. Optional. Default:
+  btrfs.exe next to this script. PATH is never searched.
+
 .EXAMPLE
   Mount-Btrfs.ps1 C:\images\rootfs.img
   Mount-Btrfs.ps1 -ImagePath disk.img -DriveLetter Y: -Part 1
@@ -34,28 +38,32 @@ param(
     [string]$DriveLetter,
 
     [Parameter()]
-    [int]$Part
+    [int]$Part,
+
+    [Parameter()]
+    [string]$BtrfsExe
 )
 
 $ErrorActionPreference = 'Stop'
 
 # ----------------------------------------------------------------------------
-# Locate btrfs.exe. Installed copy lives next to this script in Program Files;
-# fall back to PATH for dev runs.
+# Locate btrfs.exe. The installed copy lives next to this script in Program
+# Files. PATH is never searched; a development run passes -BtrfsExe explicitly.
 # ----------------------------------------------------------------------------
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exeNextToScript = Join-Path $scriptDir 'btrfs.exe'
 
-if (Test-Path $exeNextToScript) {
-    $btrfsExe = $exeNextToScript
+if ($BtrfsExe) {
+    $exePath = $BtrfsExe
 } else {
-    $cmd = Get-Command btrfs.exe -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        Write-Error "btrfs.exe not found next to this script ($scriptDir) or on PATH."
-        exit 1
-    }
-    $btrfsExe = $cmd.Source
+    $exePath = $exeNextToScript
 }
+
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    Write-Error "btrfs.exe not found at $exePath. Install it next to this script, or pass -BtrfsExe <path> for a development run."
+    exit 1
+}
+$exePath = (Resolve-Path -LiteralPath $exePath).Path
 
 # ----------------------------------------------------------------------------
 # If no image path was supplied, pop the Open-File dialog.
@@ -109,5 +117,5 @@ Write-Host "Mounting $ImagePath at $DriveLetter (read-only) ..."
 Write-Host "Ctrl-C in this window to unmount."
 Write-Host ""
 
-& $btrfsExe @args
+& $exePath @args
 exit $LASTEXITCODE
