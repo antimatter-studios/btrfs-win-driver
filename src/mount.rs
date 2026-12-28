@@ -712,10 +712,17 @@ impl Mount {
     /// refused with its error; a file inside another subvolume is refused
     /// as read-only, because that tree's handle cannot write.
     pub fn truncate(&mut self, path: &[u8], size: u64) -> fs_btrfs::Result<()> {
+        let target = self.fs.resolve_path_bytes(path)?;
+        self.truncate_target(&target, size)
+    }
+
+    /// Truncate the regular file `target` by its captured inode, never by
+    /// re-resolving a path that may have been replaced. A file in another
+    /// subvolume is refused as read-only, as [`Mount::truncate`] does.
+    pub fn truncate_target(&mut self, target: &PathTarget, size: u64) -> fs_btrfs::Result<()> {
         if !self.is_writable() {
             return Err(fs_btrfs::Error::ReadOnly);
         }
-        let target = self.fs.resolve_path_bytes(path)?;
         if target.tree.is_some() {
             return Err(fs_btrfs::Error::ReadOnly);
         }
@@ -725,6 +732,165 @@ impl Mount {
         self.fs.truncate(target.inode.ino, size)?;
         self.flush_devices()?;
         Ok(())
+    }
+
+    /// Read `target`'s inode again through the tree it belongs to, keeping
+    /// the captured inode identity rather than re-resolving a path.
+    pub fn refresh_target(&self, target: &PathTarget) -> fs_btrfs::Result<PathTarget> {
+        match &target.tree {
+            None => Ok(PathTarget {
+                tree: None,
+                inode: self.fs.read_inode(target.inode.ino)?,
+            }),
+            Some(tree) => {
+                let id = tree.subvolume_at(b"/")?;
+                let fresh = self.fs.open_subvolume(id)?;
+                let inode = fresh.read_inode(target.inode.ino)?;
+                Ok(PathTarget {
+                    tree: Some(fresh),
+                    inode,
+                })
+            }
+        }
+    }
+
+    /// Capture the directory entry identity at `path` without following a
+    /// final symlink.
+    pub fn entry_identity(&self, path: &[u8]) -> fs_btrfs::Result<EntryIdentity> {
+        if path.is_empty() || path == b"/" {
+            let root = self.fs.resolve_path_bytes(b"/")?;
+            return Ok(EntryIdentity {
+                parent_ino: root.inode.ino,
+                name: Vec::new(),
+                ino: root.inode.ino,
+                in_default_subvolume: root.tree.is_none(),
+            });
+        }
+        let (parent_path, name) = Self::parent_name(path)?;
+        let parent = self.fs.resolve_path_bytes(&parent_path)?;
+        if !parent.inode.is_dir() {
+            return Err(fs_btrfs::Error::NotADirectory);
+        }
+        let entry = self.fs.resolve_path_bytes(path)?;
+        Ok(EntryIdentity {
+            parent_ino: parent.inode.ino,
+            name,
+            ino: entry.inode.ino,
+            in_default_subvolume: parent.tree.is_none() && entry.tree.is_none(),
+        })
+    }
+
+    /// Look up the entry an identity captured, failing when the name now
+    /// names another inode (or has gone), or when it is not in the default
+    /// subvolume.
+    fn lookup_identity(&self, identity: &EntryIdentity) -> fs_btrfs::Result<Inode> {
+        if !identity.in_default_subvolume {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if identity.name.is_empty() {
+            return Err(fs_btrfs::Error::UnsupportedFeature(
+                "the root directory has no parent entry".to_string(),
+            ));
+        }
+        let parent = self.fs.read_inode(identity.parent_ino)?;
+        if !parent.is_dir() {
+            return Err(fs_btrfs::Error::NotADirectory);
+        }
+        let inode = self.fs.lookup(identity.parent_ino, &identity.name)?;
+        if inode.ino != identity.ino {
+            return Err(fs_btrfs::Error::NotFound);
+        }
+        Ok(inode)
+    }
+
+    /// Check that the entry an identity captured can be deleted, and that
+    /// the name still names that inode.
+    pub fn check_delete_identity(&self, identity: &EntryIdentity) -> fs_btrfs::Result<()> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        let inode = self.lookup_identity(identity)?;
+        if inode.is_dir() && !self.fs.read_dir(inode.ino)?.is_empty() {
+            return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                "directory {:?} is not empty",
+                String::from_utf8_lossy(&identity.name)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Delete the entry an identity captured, under the mount lock, only
+    /// while its parent and name still resolve to the captured inode.
+    pub fn delete_identity(&mut self, identity: &EntryIdentity) -> fs_btrfs::Result<()> {
+        self.check_delete_identity(identity)?;
+        let inode = self.lookup_identity(identity)?;
+        if inode.is_dir() {
+            self.fs.rmdir(identity.parent_ino, &identity.name)?;
+        } else {
+            self.fs.unlink(identity.parent_ino, &identity.name)?;
+        }
+        self.flush_devices()?;
+        Ok(())
+    }
+
+    /// Rename the entry an identity captured to `new`, under the mount lock,
+    /// only while its parent and name still resolve to the captured inode.
+    pub fn rename_identity(
+        &mut self,
+        identity: &EntryIdentity,
+        new: &[u8],
+        replace: bool,
+    ) -> fs_btrfs::Result<()> {
+        if !self.is_writable() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        self.lookup_identity(identity)?;
+        let (new_parent_path, new_name) = Self::parent_name(new)?;
+        let new_parent = self.fs.resolve_path_bytes(&new_parent_path)?;
+        if new_parent.tree.is_some() {
+            return Err(fs_btrfs::Error::ReadOnly);
+        }
+        if !new_parent.inode.is_dir() {
+            return Err(fs_btrfs::Error::NotADirectory);
+        }
+        if !replace {
+            match self.fs.resolve_path_bytes(new) {
+                Ok(_) => {
+                    return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                        "destination {:?} already exists",
+                        String::from_utf8_lossy(&new_name)
+                    )))
+                }
+                Err(fs_btrfs::Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.fs.rename(
+            identity.parent_ino,
+            &identity.name,
+            new_parent.inode.ino,
+            &new_name,
+        )?;
+        self.flush_devices()?;
+        Ok(())
+    }
+
+    /// The SDDL security descriptor for `target` from its uid, gid, mode and
+    /// `system.posix_acl_access` xattr, failing closed on a malformed or
+    /// unreadable ACL.
+    pub fn security_sddl_for_target(&self, target: &PathTarget) -> String {
+        match target
+            .fs(&self.fs)
+            .get_xattr(target.inode.ino, POSIX_ACL_ACCESS_XATTR)
+        {
+            Ok(acl) => security_sddl_or_fail_closed(
+                target.inode.uid,
+                target.inode.gid,
+                target.inode.mode,
+                acl.as_deref(),
+            ),
+            Err(_) => FAIL_CLOSED_SECURITY_SDDL.to_string(),
+        }
     }
 
     /// Move the name `old` to `new` inside the default subvolume,
@@ -807,17 +973,8 @@ impl Mount {
     /// refuses is refused with its error; a name in another subvolume is
     /// refused as read-only, because that tree's handle cannot write.
     pub fn delete(&mut self, path: &[u8]) -> fs_btrfs::Result<()> {
-        self.check_delete(path)?;
-        let (parent_path, name) = Self::parent_name(path)?;
-        let parent = self.fs.resolve_path_bytes(&parent_path)?;
-        let target = self.fs.resolve_path_bytes(path)?;
-        if target.inode.is_dir() {
-            self.fs.rmdir(parent.inode.ino, &name)?;
-        } else {
-            self.fs.unlink(parent.inode.ino, &name)?;
-        }
-        self.flush_devices()?;
-        Ok(())
+        let identity = self.entry_identity(path)?;
+        self.delete_identity(&identity)
     }
 
     /// Whether `inode` of a tree that is writable (`tree_writable`) is
@@ -1162,6 +1319,220 @@ fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The POSIX access ACL extended attribute on a Btrfs inode.
+pub const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access";
+
+const POSIX_ACL_XATTR_VERSION: u32 = 2;
+const POSIX_ACL_USER_OBJ: u16 = 0x01;
+const POSIX_ACL_USER: u16 = 0x02;
+const POSIX_ACL_GROUP_OBJ: u16 = 0x04;
+const POSIX_ACL_GROUP: u16 = 0x08;
+const POSIX_ACL_MASK: u16 = 0x10;
+const POSIX_ACL_OTHER: u16 = 0x20;
+const POSIX_ACL_UNDEFINED_ID: u32 = 0xffff_ffff;
+
+/// The descriptor used when an inode's ACL cannot be read or parsed: only
+/// SYSTEM and administrators keep access, and no other principal is
+/// granted anything.
+pub const FAIL_CLOSED_SECURITY_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// A validated POSIX access ACL, with named entries and the group class
+/// already masked as the kernel applies them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosixAcl {
+    pub user_obj: u8,
+    pub group_obj: u8,
+    pub other: u8,
+    pub mask: Option<u8>,
+    pub named_users: Vec<(u32, u8)>,
+    pub named_groups: Vec<(u32, u8)>,
+}
+
+/// Parse the little-endian `system.posix_acl_access` xattr value.
+///
+/// Malformed input is refused rather than guessed at: wrong version,
+/// truncated or oversized records, unknown tags, duplicate entries,
+/// out-of-range permission bits, malformed ids and named entries without a
+/// mask all fail closed.
+pub fn parse_posix_acl(bytes: &[u8]) -> Result<PosixAcl, String> {
+    if bytes.len() < 4 + 3 * 8 {
+        return Err(format!("POSIX ACL is {} bytes, shorter than three entries", bytes.len()));
+    }
+    if !(bytes.len() - 4).is_multiple_of(8) {
+        return Err("POSIX ACL has a partial entry".to_string());
+    }
+    let version = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
+    if version != POSIX_ACL_XATTR_VERSION {
+        return Err(format!("POSIX ACL has version {version}, expected {POSIX_ACL_XATTR_VERSION}"));
+    }
+    let mut user_obj: Option<u8> = None;
+    let mut group_obj: Option<u8> = None;
+    let mut other: Option<u8> = None;
+    let mut mask: Option<u8> = None;
+    let mut named_users: Vec<(u32, u8)> = Vec::new();
+    let mut named_groups: Vec<(u32, u8)> = Vec::new();
+    for entry in bytes[4..].as_chunks::<8>().0 {
+        let tag = u16::from_le_bytes(entry[..2].try_into().expect("two bytes"));
+        let perm_raw = u16::from_le_bytes(entry[2..4].try_into().expect("two bytes"));
+        let id = u32::from_le_bytes(entry[4..8].try_into().expect("four bytes"));
+        if perm_raw & !7 != 0 {
+            return Err(format!("POSIX ACL entry has permission bits {perm_raw:#x}"));
+        }
+        let perm = perm_raw as u8;
+        match tag {
+            POSIX_ACL_USER_OBJ => {
+                if id != POSIX_ACL_UNDEFINED_ID || user_obj.replace(perm).is_some() {
+                    return Err("POSIX ACL has a malformed or duplicate user_obj entry".to_string());
+                }
+            }
+            POSIX_ACL_USER => {
+                if id == POSIX_ACL_UNDEFINED_ID || named_users.iter().any(|(u, _)| *u == id) {
+                    return Err(format!("POSIX ACL has a malformed or duplicate user entry {id}"));
+                }
+                named_users.push((id, perm));
+            }
+            POSIX_ACL_GROUP_OBJ => {
+                if id != POSIX_ACL_UNDEFINED_ID || group_obj.replace(perm).is_some() {
+                    return Err(
+                        "POSIX ACL has a malformed or duplicate group_obj entry".to_string()
+                    );
+                }
+            }
+            POSIX_ACL_GROUP => {
+                if id == POSIX_ACL_UNDEFINED_ID || named_groups.iter().any(|(g, _)| *g == id) {
+                    return Err(format!("POSIX ACL has a malformed or duplicate group entry {id}"));
+                }
+                named_groups.push((id, perm));
+            }
+            POSIX_ACL_MASK => {
+                if id != POSIX_ACL_UNDEFINED_ID || mask.replace(perm).is_some() {
+                    return Err("POSIX ACL has a malformed or duplicate mask entry".to_string());
+                }
+            }
+            POSIX_ACL_OTHER => {
+                if id != POSIX_ACL_UNDEFINED_ID || other.replace(perm).is_some() {
+                    return Err("POSIX ACL has a malformed or duplicate other entry".to_string());
+                }
+            }
+            _ => return Err(format!("POSIX ACL has unknown entry tag {tag:#x}")),
+        }
+    }
+    let user_obj = user_obj.ok_or_else(|| "POSIX ACL has no user_obj entry".to_string())?;
+    let group_obj = group_obj.ok_or_else(|| "POSIX ACL has no group_obj entry".to_string())?;
+    let other = other.ok_or_else(|| "POSIX ACL has no other entry".to_string())?;
+    if (!named_users.is_empty() || !named_groups.is_empty()) && mask.is_none() {
+        return Err("POSIX ACL has named entries without a mask".to_string());
+    }
+    let group_mask = mask.unwrap_or(7);
+    let group_obj = group_obj & group_mask;
+    let named_users = named_users
+        .into_iter()
+        .map(|(id, perm)| (id, perm & group_mask))
+        .collect();
+    let named_groups = named_groups
+        .into_iter()
+        .map(|(id, perm)| (id, perm & group_mask))
+        .collect();
+    Ok(PosixAcl {
+        user_obj,
+        group_obj,
+        other,
+        mask,
+        named_users,
+        named_groups,
+    })
+}
+
+fn push_allow_ace(sddl: &mut String, perm: u8, sid: &str) {
+    let perm = perm & 7;
+    if perm == 0 {
+        return;
+    }
+    let mut rights = String::new();
+    if perm & 4 != 0 {
+        rights.push_str("FR");
+    }
+    if perm & 1 != 0 {
+        rights.push_str("FX");
+    }
+    if perm & 2 != 0 {
+        rights.push_str("FW");
+    }
+    sddl.push_str(&format!("(A;;{rights};;;{sid})"));
+}
+
+/// Build the per-entry SDDL security descriptor for an inode from its Unix
+/// mode and POSIX ACL xattr.
+///
+/// SYSTEM and administrators keep full control. The Unix owner maps to the
+/// WSL/Samba well-known SID `S-1-22-1-<uid>`, the owning group to
+/// `S-1-22-2-<gid>`, and any named ACL entries to their respective
+/// `S-1-22-1-*` / `S-1-22-2-*` SIDs. Builtin Users (`BU`) receives only
+/// the rights the `other` class (or the ACL's `other` entry) allows, so a
+/// 0600 file or 0700 directory grants it nothing. Malformed ACLs are
+/// returned as an error for the caller to fail closed.
+pub fn security_sddl_for(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    acl: Option<&[u8]>,
+) -> Result<String, String> {
+    let (owner, group, other, named_users, named_groups) = match acl {
+        Some(bytes) => {
+            let parsed = parse_posix_acl(bytes)?;
+            (
+                parsed.user_obj,
+                parsed.group_obj,
+                parsed.other,
+                parsed.named_users,
+                parsed.named_groups,
+            )
+        }
+        None => (
+            ((mode >> 6) & 7) as u8,
+            ((mode >> 3) & 7) as u8,
+            (mode & 7) as u8,
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let mut sddl = String::from("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    push_allow_ace(&mut sddl, owner, &format!("S-1-22-1-{uid}"));
+    for (id, perm) in named_users {
+        push_allow_ace(&mut sddl, perm, &format!("S-1-22-1-{id}"));
+    }
+    push_allow_ace(&mut sddl, group, &format!("S-1-22-2-{gid}"));
+    for (id, perm) in named_groups {
+        push_allow_ace(&mut sddl, perm, &format!("S-1-22-2-{id}"));
+    }
+    push_allow_ace(&mut sddl, other, "BU");
+    Ok(sddl)
+}
+
+/// [`security_sddl_for`], replacing a malformed ACL with the fail-closed
+/// descriptor that grants access only to SYSTEM and administrators.
+pub fn security_sddl_or_fail_closed(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    acl: Option<&[u8]>,
+) -> String {
+    security_sddl_for(uid, gid, mode, acl)
+        .unwrap_or_else(|_| FAIL_CLOSED_SECURITY_SDDL.to_string())
+}
+
+/// A directory entry's identity captured when a handle is opened: the
+/// parent directory inode, the entry name and the inode the name resolved
+/// to, without following a final symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryIdentity {
+    pub parent_ino: u64,
+    pub name: Vec<u8>,
+    pub ino: u64,
+    /// The parent and entry both belong to the default subvolume.
+    pub in_default_subvolume: bool,
+}
+
 #[cfg(not(all(windows, feature = "mount")))]
 fn run_impl(_mount: Mount, _mount_point: &str) -> Result<()> {
     bail!("btrfs: a WinFsp mount needs Windows and a build with --features mount")
@@ -1388,14 +1759,30 @@ mod winfsp_adapter {
         }
     }
 
-    /// Per-open state: the path, and the inode it resolved to with the
-    /// subvolume tree that inode belongs to.
+    /// Per-open state: the path, the inode it resolved to with the
+    /// subvolume tree that inode belongs to, the directory entry identity
+    /// captured at open and the tracked delete disposition.
     pub struct BtrfsFileContext {
         path: Mutex<Vec<u8>>,
         target: Mutex<PathTarget>,
+        identity: Mutex<Option<super::EntryIdentity>>,
+        delete_pending: Mutex<bool>,
     }
 
     impl BtrfsFileContext {
+        fn new(
+            path: Vec<u8>,
+            target: PathTarget,
+            identity: Option<super::EntryIdentity>,
+        ) -> Self {
+            Self {
+                path: Mutex::new(path),
+                target: Mutex::new(target),
+                identity: Mutex::new(identity),
+                delete_pending: Mutex::new(false),
+            }
+        }
+
         /// The path the handle names, after any rename.
         fn lock_path(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
             self.path.lock().unwrap_or_else(|e| e.into_inner())
@@ -1406,13 +1793,19 @@ mod winfsp_adapter {
         fn lock_target(&self) -> std::sync::MutexGuard<'_, PathTarget> {
             self.target.lock().unwrap_or_else(|e| e.into_inner())
         }
-    }
 
-    /// Security descriptor returned for every path: SYSTEM and
-    /// administrators have full access, and every other user can only read
-    /// and traverse.
-    const MOUNT_SECURITY_SDDL: &str =
-        "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;WD)";
+        /// The parent/name/inode identity captured at open or last rename.
+        fn lock_identity(
+            &self,
+        ) -> std::sync::MutexGuard<'_, Option<super::EntryIdentity>> {
+            self.identity.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Whether a delete was requested through `set_delete`.
+        fn lock_delete_pending(&self) -> std::sync::MutexGuard<'_, bool> {
+            self.delete_pending.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
 
     /// Expand the generic file rights in `sddl` into the explicit file
     /// rights they stand for. WinFsp checks access against the descriptor
@@ -1520,8 +1913,6 @@ mod winfsp_adapter {
         label: String,
         totals: (u64, u64),
         read_only: bool,
-        /// Returned for every path by `get_security_by_name`.
-        security_descriptor: Vec<u8>,
     }
 
     impl BtrfsContext {
@@ -1562,6 +1953,14 @@ mod winfsp_adapter {
             self.with_mount(|m| m.resolve(path))
                 .map_err(|e| err_to_status(e).into())
         }
+
+        /// Build the binary security descriptor for a captured target from
+        /// its on-disk permissions and ACL, failing closed if the ACL is
+        /// malformed.
+        fn descriptor_for(&self, target: &PathTarget) -> FspResult<Vec<u8>> {
+            let sddl = self.with_mount(|m| m.security_sddl_for_target(target));
+            read_sddl(&sddl).map_err(|_| STATUS_ACCESS_DENIED.into())
+        }
     }
 
     impl FileSystemContext for BtrfsContext {
@@ -1574,14 +1973,15 @@ mod winfsp_adapter {
             _resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> FspResult<FileSecurity> {
             let target = self.resolve(&winpath_to_unix(file_name)?)?;
-            let size = self.security_descriptor.len() as u64;
+            let descriptor = self.descriptor_for(&target)?;
+            let size = descriptor.len() as u64;
             if let Some(buffer) = security_descriptor {
                 if (buffer.len() as u64) >= size {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            self.security_descriptor.as_ptr(),
+                            descriptor.as_ptr(),
                             buffer.as_mut_ptr() as *mut u8,
-                            self.security_descriptor.len(),
+                            descriptor.len(),
                         );
                     }
                 }
@@ -1591,6 +1991,28 @@ mod winfsp_adapter {
                 sz_security_descriptor: size,
                 attributes: file_attributes(&target.inode, self.offered(&target)),
             })
+        }
+
+        fn get_security(
+            &self,
+            context: &Self::FileContext,
+            security_descriptor: Option<&mut [c_void]>,
+        ) -> FspResult<u64> {
+            let target = context.lock_target();
+            let descriptor = self.descriptor_for(&target)?;
+            let size = descriptor.len() as u64;
+            if let Some(buffer) = security_descriptor {
+                if (buffer.len() as u64) >= size {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            descriptor.as_ptr(),
+                            buffer.as_mut_ptr() as *mut u8,
+                            descriptor.len(),
+                        );
+                    }
+                }
+            }
+            Ok(size)
         }
 
         fn open(
@@ -1622,11 +2044,9 @@ mod winfsp_adapter {
                     return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
                 }
             }
+            let identity = self.with_mount(|m| m.entry_identity(&path)).ok();
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
-            Ok(BtrfsFileContext {
-                path: Mutex::new(path),
-                target: Mutex::new(target),
-            })
+            Ok(BtrfsFileContext::new(path, target, identity))
         }
 
         /// Create an empty file or directory on a `--rw` mount. The
@@ -1651,20 +2071,20 @@ mod winfsp_adapter {
             let dir =
                 create_options & 0x1 != 0 || file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             let mode = if dir { 0o755 } else { 0o644 };
-            self.with_mount_mut(|m| {
-                if dir {
-                    m.mkdir(&path, mode)
-                } else {
-                    m.create(&path, mode)
-                }
-            })
-            .map_err(write_err_to_status)?;
-            let target = self.resolve(&path)?;
+            let (target, identity) = self
+                .with_mount_mut(|m| {
+                    if dir {
+                        m.mkdir(&path, mode)?;
+                    } else {
+                        m.create(&path, mode)?;
+                    }
+                    let target = m.resolve(&path)?;
+                    let identity = m.entry_identity(&path).ok();
+                    Ok::<_, fs_btrfs::Error>((target, identity))
+                })
+                .map_err(write_err_to_status)?;
             populate_file_info(&target.inode, file_info.as_mut(), self.offered(&target));
-            Ok(BtrfsFileContext {
-                path: Mutex::new(path),
-                target: Mutex::new(target),
-            })
+            Ok(BtrfsFileContext::new(path, target, identity))
         }
 
         fn close(&self, _context: Self::FileContext) {}
@@ -1820,8 +2240,10 @@ mod winfsp_adapter {
             let n = self
                 .with_mount_mut(|m| m.write(&target, offset, &buffer[..len as usize]))
                 .map_err(write_err_to_status)?;
-            let path = context.lock_path().clone();
-            *target = self.resolve(&path)?;
+            let refreshed = self
+                .with_mount(|m| m.refresh_target(&target))
+                .map_err(write_err_to_status)?;
+            *target = refreshed;
             populate_file_info(&target.inode, file_info, true);
             Ok(n as u32)
         }
@@ -1834,13 +2256,23 @@ mod winfsp_adapter {
             replace_if_exists: bool,
         ) -> FspResult<()> {
             self.ensure_writable()?;
-            let old_path = context.lock_path().clone();
             let new_path = winpath_to_unix(new_file_name)?;
-            self.with_mount_mut(|m| m.rename(&old_path, &new_path, replace_if_exists))
+            let mut identity = context.lock_identity();
+            let old_identity = identity
+                .clone()
+                .ok_or_else(|| winfsp::FspError::from(STATUS_INVALID_DEVICE_REQUEST))?;
+            let mut target = context.lock_target();
+            let (new_identity, refreshed) = self
+                .with_mount_mut(|m| {
+                    m.rename_identity(&old_identity, &new_path, replace_if_exists)?;
+                    let new_identity = m.entry_identity(&new_path)?;
+                    let refreshed = m.refresh_target(&target)?;
+                    Ok::<_, fs_btrfs::Error>((new_identity, refreshed))
+                })
                 .map_err(write_err_to_status)?;
-            let target = self.resolve(&new_path)?;
+            *identity = Some(new_identity);
+            *target = refreshed;
             *context.lock_path() = new_path;
-            *context.lock_target() = target;
             Ok(())
         }
 
@@ -1851,20 +2283,32 @@ mod winfsp_adapter {
             delete_file: bool,
         ) -> FspResult<()> {
             self.ensure_writable()?;
+            let identity = context.lock_identity();
+            let mut pending = context.lock_delete_pending();
+            *pending = false;
             if delete_file {
-                let path = context.lock_path().clone();
-                self.with_mount(|m| m.check_delete(&path))
+                let identity = identity
+                    .as_ref()
+                    .ok_or_else(|| winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                self.with_mount(|m| m.check_delete_identity(identity))
                     .map_err(write_err_to_status)?;
+                *pending = true;
             }
             Ok(())
         }
 
         fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
             if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
-                let path = context.lock_path().clone();
-                // Cleanup cannot report failure; set_delete already
-                // checked everything it could refuse.
-                let _ = self.with_mount_mut(|m| m.delete(&path));
+                let pending = *context.lock_delete_pending();
+                if pending {
+                    let identity = context.lock_identity().clone();
+                    if let Some(identity) = identity {
+                        // Cleanup cannot report failure; set_delete already
+                        // checked everything it could refuse.
+                        let _ = self.with_mount_mut(|m| m.delete_identity(&identity));
+                    }
+                }
+                *context.lock_delete_pending() = false;
             }
         }
 
@@ -1888,10 +2332,12 @@ mod winfsp_adapter {
                 return Err(STATUS_NOT_SUPPORTED.into());
             }
             if new_size != target.inode.size {
-                let path = context.lock_path().clone();
-                self.with_mount_mut(|m| m.truncate(&path, new_size))
+                self.with_mount_mut(|m| m.truncate_target(&target, new_size))
                     .map_err(write_err_to_status)?;
-                *target = self.resolve(&path)?;
+                let refreshed = self
+                    .with_mount(|m| m.refresh_target(&target))
+                    .map_err(write_err_to_status)?;
+                *target = refreshed;
             }
             populate_file_info(&target.inode, file_info, true);
             Ok(())
@@ -1941,8 +2387,10 @@ mod winfsp_adapter {
                     self.with_mount_mut(|m| m.set_times(&target, atime, mtime))
                         .map_err(write_err_to_status)?;
                 }
-                let path = context.lock_path().clone();
-                *target = self.resolve(&path)?;
+                let refreshed = self
+                    .with_mount(|m| m.refresh_target(&target))
+                    .map_err(write_err_to_status)?;
+                *target = refreshed;
             }
             populate_file_info(&target.inode, file_info, true);
             Ok(())
@@ -1954,9 +2402,11 @@ mod winfsp_adapter {
             _security_information: u32,
             _modification_descriptor: ModificationDescriptor,
         ) -> FspResult<()> {
-            // No security descriptors are stored; accepted on a writable
-            // mount so applications that set one on every open do not fail.
-            self.ensure_writable()
+            // The per-entry descriptor is derived from the Btrfs uid/gid/mode
+            // and POSIX ACL xattr; a Windows DACL has no lossless mapping to
+            // those, so a requested change is refused explicitly rather than
+            // accepted and silently discarded.
+            Err(STATUS_NOT_SUPPORTED.into())
         }
     }
 
@@ -1974,8 +2424,6 @@ mod winfsp_adapter {
             read_only,
             label: mount.label(),
             totals: mount.volume_totals(),
-            security_descriptor: read_sddl(MOUNT_SECURITY_SDDL)
-                .context("building the mount security descriptor")?,
             mount: Mutex::new(mount),
         };
 

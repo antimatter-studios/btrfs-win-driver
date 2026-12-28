@@ -793,3 +793,236 @@ fn the_cli_writes_a_multi_device_pool() {
         "the CLI in-place write to the pool did not read back"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Per-entry security policy and inode-bound handle operations (#58, #57)
+// ---------------------------------------------------------------------------
+
+use btrfs_win_driver::mount::{
+    parse_posix_acl, security_sddl_for, security_sddl_or_fail_closed,
+};
+
+fn acl_xattr(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut out = 2u32.to_le_bytes().to_vec();
+    for &(tag, perm, id) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&perm.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+fn ace_rights_for<'a>(sddl: &'a str, sid: &str) -> Vec<&'a str> {
+    sddl.split('(')
+        .filter_map(|ace| {
+            let ace = ace.trim_end_matches(')');
+            let fields: Vec<&str> = ace.split(';').collect();
+            if fields.len() == 6 && fields[0] == "A" && fields[5] == sid {
+                Some(fields[2])
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_restricted_mode_does_not_grant_builtin_users() {
+    for (mode, label) in [(0o100600, "0600 file"), (0o040700, "0700 dir")] {
+        let sddl = security_sddl_for(1000, 1000, mode, None)
+            .unwrap_or_else(|e| panic!("{label}: valid mode refused: {e}"));
+        assert!(
+            ace_rights_for(&sddl, "BU").is_empty(),
+            "{label} still grants Builtin Users: {sddl}"
+        );
+        assert!(
+            ace_rights_for(&sddl, "WD").is_empty(),
+            "{label} still grants Everyone: {sddl}"
+        );
+        assert_eq!(
+            ace_rights_for(&sddl, "SY"),
+            vec!["FA"],
+            "{label}: SYSTEM must keep full access: {sddl}"
+        );
+        assert_eq!(
+            ace_rights_for(&sddl, "BA"),
+            vec!["FA"],
+            "{label}: administrators must keep full access: {sddl}"
+        );
+        assert!(
+            sddl.contains("S-1-22-1-1000"),
+            "{label}: the Unix owner has no ACE: {sddl}"
+        );
+    }
+
+    let file_0644 = security_sddl_for(1000, 1000, 0o100644, None).expect("0644 file");
+    let bu = ace_rights_for(&file_0644, "BU");
+    assert_eq!(bu.len(), 1, "0644 should grant Builtin Users exactly once: {file_0644}");
+    assert!(bu[0].contains("FR"), "0644 does not grant Builtin Users read: {file_0644}");
+    assert!(!bu[0].contains("FW"), "0644 grants Builtin Users write: {file_0644}");
+    assert!(!bu[0].contains("FA"), "0644 grants Builtin Users full control: {file_0644}");
+
+    let dir_0755 = security_sddl_for(1000, 1000, 0o040755, None).expect("0755 dir");
+    let bu = ace_rights_for(&dir_0755, "BU");
+    assert_eq!(bu.len(), 1, "0755 dir should grant Builtin Users exactly once: {dir_0755}");
+    assert!(
+        bu[0].contains("FR") && bu[0].contains("FX"),
+        "0755 dir does not grant Builtin Users read and traverse: {dir_0755}"
+    );
+}
+
+#[test]
+fn malformed_posix_acls_fail_closed() {
+    let truncated = vec![2, 0, 0, 0, 1, 0, 6, 0];
+    assert!(parse_posix_acl(&truncated).is_err());
+    let sddl = security_sddl_or_fail_closed(1000, 1000, 0o100644, Some(&truncated));
+    assert_eq!(sddl, "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    assert!(!sddl.contains(";;;BU)"));
+    assert!(!sddl.contains("S-1-22-1-1000"));
+
+    let bad_version = {
+        let mut v = acl_xattr(&[
+            (0x01, 6, 0xffff_ffff),
+            (0x04, 4, 0xffff_ffff),
+            (0x20, 4, 0xffff_ffff),
+        ]);
+        v[0] = 3;
+        v
+    };
+    assert!(parse_posix_acl(&bad_version).is_err());
+
+    let missing_other = acl_xattr(&[(0x01, 6, 0xffff_ffff), (0x04, 4, 0xffff_ffff)]);
+    assert!(parse_posix_acl(&missing_other).is_err());
+
+    let unknown_tag = acl_xattr(&[
+        (0x01, 6, 0xffff_ffff),
+        (0x04, 4, 0xffff_ffff),
+        (0x40, 4, 0xffff_ffff),
+        (0x20, 4, 0xffff_ffff),
+    ]);
+    assert!(parse_posix_acl(&unknown_tag).is_err());
+
+    let bad_perm = acl_xattr(&[
+        (0x01, 0o10, 0xffff_ffff),
+        (0x04, 4, 0xffff_ffff),
+        (0x20, 4, 0xffff_ffff),
+    ]);
+    assert!(parse_posix_acl(&bad_perm).is_err());
+
+    let named_without_mask = acl_xattr(&[
+        (0x01, 6, 0xffff_ffff),
+        (0x02, 4, 2000),
+        (0x04, 4, 0xffff_ffff),
+        (0x20, 0, 0xffff_ffff),
+    ]);
+    assert!(parse_posix_acl(&named_without_mask).is_err());
+
+    let good = acl_xattr(&[
+        (0x01, 6, 0xffff_ffff),
+        (0x02, 4, 2000),
+        (0x04, 0, 0xffff_ffff),
+        (0x10, 4, 0xffff_ffff),
+        (0x20, 0, 0xffff_ffff),
+    ]);
+    assert!(parse_posix_acl(&good).is_ok());
+    let sddl = security_sddl_for(1000, 1000, 0o100640, Some(&good)).expect("valid ACL");
+    assert!(
+        sddl.contains("S-1-22-1-2000"),
+        "the named ACL user has no ACE: {sddl}"
+    );
+    assert!(
+        ace_rights_for(&sddl, "BU").is_empty(),
+        "an ACL with other=--- still grants Builtin Users: {sddl}"
+    );
+}
+
+#[test]
+fn a_captured_identity_does_not_follow_a_replaced_path() {
+    let scratch = Scratch::new("identity-replaced");
+    let mut m = scratch.open_rw();
+    let root_ino = m.resolve(b"/").expect("resolve /").inode.ino;
+    let target = m.resolve(b"/small.txt").expect("resolve small.txt");
+    let id = m.entry_identity(b"/small.txt").expect("entry identity");
+    assert_eq!(id.parent_ino, root_ino);
+    assert_eq!(id.name, b"small.txt");
+    assert_eq!(id.ino, target.inode.ino);
+
+    // Replace the name: the original inode moves away and a new one takes its place.
+    m.rename(b"/small.txt", b"/moved.txt", false).expect("move original away");
+    m.create(b"/small.txt", 0o600).expect("create replacement");
+    let replacement = m.resolve(b"/small.txt").expect("resolve replacement");
+    assert_ne!(replacement.inode.ino, target.inode.ino);
+    m.write(&replacement, 0, b"replacement").expect("write replacement");
+
+    // Refreshing the captured handle reads the original inode, not the new name.
+    let refreshed = m.refresh_target(&target).expect("refresh captured target");
+    assert_eq!(refreshed.inode.ino, target.inode.ino);
+    assert_eq!(refreshed.inode.size, target.inode.size);
+
+    // Truncating through the captured target truncates the original, not the replacement.
+    m.truncate_target(&target, 3).expect("truncate original by target");
+    assert_eq!(m.read_path("/moved.txt").expect("read original"), b"hel");
+    assert_eq!(
+        m.read_path("/small.txt").expect("read replacement"),
+        b"replacement",
+        "the replacement was truncated"
+    );
+
+    // Delete and check-delete bound to the captured identity refuse once the name
+    // names another inode, and leave the replacement in place.
+    assert!(
+        m.check_delete_identity(&id).is_err(),
+        "check-delete accepted a replacement inode"
+    );
+    assert!(
+        m.delete_identity(&id).is_err(),
+        "delete removed a replacement inode"
+    );
+    assert_eq!(m.read_path("/small.txt").expect("replacement survives"), b"replacement");
+
+    // Rename bound to the captured identity refuses too: neither the replacement
+    // nor the original is moved.
+    assert!(
+        m.rename_identity(&id, b"/renamed.txt", false).is_err(),
+        "rename moved a replacement inode"
+    );
+    assert_eq!(m.read_path("/small.txt").expect("replacement survives"), b"replacement");
+    assert!(m.resolve(b"/renamed.txt").is_err(), "rename created /renamed.txt");
+}
+
+#[test]
+fn a_captured_identity_renames_and_deletes_the_original_entry() {
+    let scratch = Scratch::new("identity-ok");
+    let mut m = scratch.open_rw();
+    let id = m.entry_identity(b"/small.txt").expect("entry identity");
+    m.rename_identity(&id, b"/renamed.txt", false).expect("rename through identity");
+    assert!(m.resolve(b"/small.txt").is_err(), "/small.txt survived the rename");
+    assert_eq!(m.read_path("/renamed.txt").expect("read renamed"), b"hello btrfs");
+
+    let moved = m.entry_identity(b"/renamed.txt").expect("new identity");
+    assert_eq!(moved.ino, id.ino);
+    m.check_delete_identity(&moved).expect("check-delete the renamed entry");
+    m.delete_identity(&moved).expect("delete through identity");
+    assert!(m.resolve(b"/renamed.txt").is_err(), "/renamed.txt survived delete");
+    assert_eq!(m.read_path("/empty.txt").expect("read empty.txt"), Vec::<u8>::new());
+}
+
+#[test]
+fn a_captured_symlink_identity_deletes_only_the_link() {
+    let scratch = Scratch::new("identity-symlink");
+    let mut m = scratch.open_rw();
+    let target = m.resolve(b"/link-to-small").expect("resolve symlink target");
+    assert!(target.inode.is_regular_file());
+    let id = m.entry_identity(b"/link-to-small").expect("symlink entry identity");
+    assert_ne!(
+        id.ino, target.inode.ino,
+        "the entry identity must name the symlink entry, not its target"
+    );
+    m.delete_identity(&id).expect("delete symlink entry");
+    assert!(m.resolve(b"/link-to-small").is_err(), "the symlink is still present");
+    assert_eq!(
+        m.read_path("/small.txt").expect("read symlink target"),
+        b"hello btrfs",
+        "deleting the symlink removed or changed its target"
+    );
+}

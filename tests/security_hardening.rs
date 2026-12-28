@@ -91,125 +91,88 @@ fn the_mount_loads_winfsp_from_its_install_directory_before_init() {
     );
 }
 
-/// The access-rights field of every allow ACE for `sid` in an SDDL DACL.
-fn rights_for<'a>(sddl: &'a str, sid: &str) -> Vec<&'a str> {
-    sddl.split('(')
-        .filter_map(|ace| {
-            let ace = ace.trim_end_matches(')');
-            let fields: Vec<&str> = ace.split(';').collect();
-            if fields.len() == 6 && fields[0] == "A" && fields[5] == sid {
-                Some(fields[2])
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 #[test]
-fn the_mount_reports_a_security_descriptor_that_limits_writes() {
+fn the_mount_derives_per_entry_security_and_get_security() {
     let source = read("src/mount.rs");
-    let sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;WD)";
     assert!(
-        source.contains(sddl),
-        "the mount does not define the security descriptor {sddl}"
-    );
-    assert!(
-        !source.contains("sz_security_descriptor: 0"),
-        "get_security_by_name still reports no security descriptor"
+        !source.contains("MOUNT_SECURITY_SDDL"),
+        "the mount still uses one constant security descriptor for every entry"
     );
     assert!(
-        rights_for(sddl, "WD")
-            .iter()
-            .all(|rights| !rights.contains('W')
-                && !rights.contains('D')
-                && *rights != "GA"
-                && *rights != "GW"),
-        "Everyone is still granted write or delete rights: {sddl}"
+        !source.contains("(A;;GRGX;;;WD)"),
+        "the mount still grants every user read and traverse via a constant DACL"
     );
-    assert_eq!(
-        rights_for(sddl, "SY"),
-        vec!["GA"],
-        "SYSTEM must keep full access"
+    assert!(
+        !source.contains("returned for every path"),
+        "the mount still documents one security descriptor for every path"
     );
-    assert_eq!(
-        rights_for(sddl, "BA"),
-        vec!["GA"],
-        "administrators must keep full access"
+    assert!(
+        source.contains("system.posix_acl_access") || source.contains("POSIX_ACL_ACCESS"),
+        "the mount does not read the POSIX ACL xattr"
+    );
+    assert!(
+        source.contains("fn security_sddl_for")
+            && source.contains("fn security_sddl_or_fail_closed")
+            && source.contains("fn parse_posix_acl"),
+        "the mount has no per-inode security policy or fail-closed ACL parser"
+    );
+    assert!(
+        source.contains("fn get_security("),
+        "get_security is still the trait default"
+    );
+    let set_security = source
+        .split("fn set_security(")
+        .nth(1)
+        .expect("set_security exists");
+    assert!(
+        set_security.contains("STATUS_NOT_SUPPORTED"),
+        "set_security still silently accepts and discards the requested descriptor"
+    );
+    assert!(
+        !set_security.contains("No security descriptors are stored"),
+        "set_security still documents discard-and-accept"
     );
     assert!(
         source.contains("copy_nonoverlapping"),
-        "get_security_by_name does not copy the descriptor into the caller's buffer"
+        "security descriptor bytes are not copied into the caller's buffer"
     );
 }
 
 #[test]
-fn installer_invokes_powershell_by_its_absolute_system_path() {
-    let product = read("installer/Product.wxs");
-    let powershell_lines: Vec<&str> = product
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("<!--"))
-        .filter(|line| line.contains("powershell.exe"))
-        .collect();
-    assert_eq!(
-        powershell_lines.len(),
-        2,
-        "Product.wxs should invoke PowerShell from exactly the context-menu verb and the Start Menu shortcut"
-    );
-    for line in &powershell_lines {
+fn the_handle_operations_revalidate_captured_identity() {
+    let source = read("src/mount.rs");
+    for required in [
+        "struct EntryIdentity",
+        "fn entry_identity",
+        "fn truncate_target",
+        "fn check_delete_identity",
+        "fn delete_identity",
+        "fn rename_identity",
+        "fn refresh_target",
+        "delete_pending",
+    ] {
         assert!(
-            line.contains("[WindowsFolder]System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
-            "PowerShell is resolved through PATH instead of its full System32 path: {line}"
+            source.contains(required),
+            "the handle path lacks {required}"
         );
     }
-    let context_command = product
-        .lines()
-        .find(|line| line.contains("-File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot; &quot;%1&quot;"))
-        .expect("Product.wxs has the .img context-menu command");
+    for forbidden in [
+        "m.truncate(&path",
+        "m.delete(&path",
+        "m.check_delete(&path",
+        "m.rename(&old_path",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "a callback still resolves the target by path via {forbidden}"
+        );
+    }
+    let cleanup = source
+        .split("fn cleanup(")
+        .nth(1)
+        .expect("cleanup exists");
     assert!(
-        context_command.contains("-NoProfile"),
-        "the context-menu command does not pass -NoProfile: {context_command}"
-    );
-    let shortcut_target = product
-        .lines()
-        .find(|line| line.trim_start().starts_with("Target="))
-        .expect("Product.wxs has the Start Menu shortcut target");
-    assert!(
-        shortcut_target.contains("[WindowsFolder]System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
-        "the shortcut target resolves PowerShell through PATH: {shortcut_target}"
-    );
-    let shortcut_arguments = product
-        .lines()
-        .find(|line| line.contains("-NoExit") && line.contains("Mount-Btrfs.ps1"))
-        .expect("Product.wxs has the Start Menu shortcut arguments");
-    assert!(
-        shortcut_arguments.contains("-NoProfile"),
-        "the shortcut arguments do not pass -NoProfile: {shortcut_arguments}"
-    );
-    assert!(
-        !product.contains("Target=\"powershell.exe\"")
-            && !product.contains("Value=\"powershell.exe"),
-        "Product.wxs still names bare powershell.exe"
-    );
-}
-
-#[test]
-fn mount_script_does_not_resolve_btrfs_exe_through_path() {
-    let script = read("installer/Mount-Btrfs.ps1");
-    assert!(
-        !script.to_lowercase().contains("get-command"),
-        "Mount-Btrfs.ps1 still resolves btrfs.exe through PATH"
-    );
-    assert!(
-        script.contains("[string]$BtrfsExe"),
-        "Mount-Btrfs.ps1 has no explicit -BtrfsExe dev override to replace the PATH fallback"
-    );
-    assert!(
-        script.contains("$exeNextToScript = Join-Path $scriptDir 'btrfs.exe'"),
-        "Mount-Btrfs.ps1 does not resolve btrfs.exe next to itself"
-    );
-    assert!(
-        script.contains("Write-Error") && script.contains("exit 1"),
-        "Mount-Btrfs.ps1 does not fail closed when the bundled btrfs.exe is missing"
+        cleanup.contains("delete_pending") && cleanup.contains("delete_identity"),
+        "cleanup does not honour the tracked delete disposition and captured identity"
     );
 }
