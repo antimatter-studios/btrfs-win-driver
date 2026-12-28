@@ -91,21 +91,6 @@ fn the_mount_loads_winfsp_from_its_install_directory_before_init() {
     );
 }
 
-/// The access-rights field of every allow ACE for `sid` in an SDDL DACL.
-fn rights_for<'a>(sddl: &'a str, sid: &str) -> Vec<&'a str> {
-    sddl.split('(')
-        .filter_map(|ace| {
-            let ace = ace.trim_end_matches(')');
-            let fields: Vec<&str> = ace.split(';').collect();
-            if fields.len() == 6 && fields[0] == "A" && fields[5] == sid {
-                Some(fields[2])
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 #[test]
 fn the_mount_derives_per_entry_security_and_get_security() {
     let source = read("src/mount.rs");
