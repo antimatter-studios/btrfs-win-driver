@@ -641,8 +641,8 @@ fn a_single_device_image_keeps_its_cli_output_and_path() {
 fn unsafe_and_long_names_are_listed_and_addressable() {
     let m = mount();
     let names: Vec<Vec<u8>> = m
-        .children(b"/dir/nested/names")
-        .expect("list /dir/nested/names")
+        .children(b"/compressed/names")
+        .expect("list /compressed/names")
         .into_iter()
         .map(|c| c.name)
         .collect();
@@ -662,7 +662,7 @@ fn unsafe_and_long_names_are_listed_and_addressable() {
         assert!(names.iter().any(|got| got == name), "missing {:?}", String::from_utf8_lossy(name));
     }
     assert_eq!(
-        m.read_path("/dir/nested/names/back\\slash.txt").expect("read backslash name"),
+        m.read_path("/compressed/names/back\\slash.txt").expect("read backslash name"),
         b"backslash entry"
     );
     let escaped = represented_name(b"back\\slash.txt");
@@ -693,15 +693,17 @@ fn unsafe_and_long_names_are_listed_and_addressable() {
 #[test]
 fn a_crafted_symlink_chain_is_bounded() {
     let m = mount();
-    let err = m
-        .resolve(b"/dir/nested/chain/component-link-00")
-        .expect_err("a chain over the total component limit is refused");
+    let err = match m.resolve(b"/compressed/chain/component-link-00") {
+        Ok(_) => panic!("a chain over the total component limit is refused"),
+        Err(err) => err,
+    };
     assert!(matches!(err, Error::UnsupportedFeature(_)), "{err:?}");
     assert!(err.to_string().contains("component"), "{err}");
 
-    let err = m
-        .resolve(b"/dir/nested/chain/bytes-link-00")
-        .expect_err("a chain over the total expanded byte limit is refused");
+    let err = match m.resolve(b"/compressed/chain/bytes-link-00") {
+        Ok(_) => panic!("a chain over the total expanded byte limit is refused"),
+        Err(err) => err,
+    };
     assert!(matches!(err, Error::UnsupportedFeature(_)), "{err:?}");
     assert!(err.to_string().contains("bytes") || err.to_string().contains("length"), "{err}");
 }

@@ -111,11 +111,11 @@ PY
 
   # Directory names with bytes Windows cannot show unchanged, and names whose
   # representation would exceed Windows's 255 UTF-16-unit component limit.
-  # They live below /dir/nested so the kernel text oracle on the root listing
+  # They live below /compressed so the kernel text oracle on the root listing
   # still compares ordinary names exactly.
-  mkdir -p "$mnt/dir/nested/names"
-  printf 'short entry' > "$mnt/dir/nested/names/short.txt"
-  python3 - "$mnt/dir/nested/names" <<'NAMES'
+  mkdir -p "$mnt/compressed/names"
+  printf 'short entry' > "$mnt/compressed/names/short.txt"
+  python3 - "$mnt/compressed/names" <<'NAMES'
 import os, sys
 base = os.fsencode(sys.argv[1])
 for name, data in [
@@ -133,8 +133,8 @@ NAMES
   # Crafted symlink chains: one exceeds the total component limit, the other
   # exceeds the total expanded-target byte limit, while both stay well within
   # MAX_SYMLINKS=40 and Linux's per-link PATH_MAX.
-  mkdir -p "$mnt/dir/nested/chain"
-  python3 - "$mnt/dir/nested/chain" <<'CHAINS'
+  mkdir -p "$mnt/compressed/chain"
+  python3 - "$mnt/compressed/chain" <<'CHAINS'
 import os, sys
 base = os.fsencode(sys.argv[1])
 # 24 links, each target 12 repeats of the 255-byte name and `..`: 24*30
@@ -142,13 +142,17 @@ base = os.fsencode(sys.argv[1])
 long_name = b"a" * 255
 os.mkdir(os.path.join(base, long_name))
 for i in range(22, -1, -1):
-    nxt = b"bytes-link-%02d" % (i + 1) if i < 22 else b"/small.txt"
-    target = (long_name + b"/../") * 12 + nxt
+    if i == 22:
+        target = b"/small.txt"
+    else:
+        target = (long_name + b"/../") * 12 + b"bytes-link-%02d" % (i + 1)
     os.symlink(target, os.path.join(base, b"bytes-link-%02d" % i))
 # 12 links, each target 60 repeats of `dir/..`: 12*124 components > 1024.
 for i in range(11, -1, -1):
-    nxt = b"component-link-%02d" % (i + 1) if i < 11 else b"/small.txt"
-    target = b"/dir/../" * 60 + b"dir/nested/chain/" + nxt
+    if i == 11:
+        target = b"/dir/../" * 60 + b"small.txt"
+    else:
+        target = b"/dir/../" * 60 + b"compressed/chain/" + b"component-link-%02d" % (i + 1)
     os.symlink(target, os.path.join(base, b"component-link-%02d" % i))
 CHAINS
 

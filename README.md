@@ -72,16 +72,19 @@ and tested against real filesystems. Released as a pre-release: [v0.1.1](https:/
   device that is missing, and `--degraded` opens an incomplete pool
   read-only through the reader's degraded read. `btrfs info` lists each
   member's device id, path, size and UUID.
-- **Non-UTF-8 directory names are represented, never dropped.** A name
-  that is valid UTF-8 and does not start with `%btrfs-raw-` is listed and
-  opened unchanged. Every other name (a Btrfs name with bytes that are not
-  valid UTF-8, or a valid UTF-8 name already starting with that prefix) is
-  shown on Windows and by `btrfs ls` as `%btrfs-raw-` followed by every
-  stored byte in lowercase hexadecimal; opening that represented name on
-  the mount decodes it back to the stored bytes, so the entry is visible
-  and addressable. A represented name that would exceed Windows's 255
-  UTF-16-unit component limit is refused with an explicit error rather
-  than omitted.
+- **Non-UTF-8 and Windows-unsafe directory names are represented, never
+  aliased.** A name that is valid UTF-8, safe as a Windows path component
+  and does not start with `%btrfs-raw-` is listed and opened unchanged.
+  Every other name (bytes that are not valid UTF-8, a backslash or other
+  Windows-invalid character, a trailing dot or space, a reserved device
+  name, or a valid UTF-8 name already starting with that prefix) is shown
+  on Windows and by `btrfs ls` as `%btrfs-raw-` followed by every stored
+  byte in lowercase hexadecimal; opening that represented name on the
+  mount decodes it back to the stored bytes, so the entry is visible and
+  addressable. A represented name that would exceed Windows's 255
+  UTF-16-unit component limit is skipped from the Windows directory
+  listing so its siblings still list, while `btrfs ls` and `Mount::children`
+  still return it in full.
 - **Opt-in auto-mount.** The installer registers `BtrfsWatcher` as a
   demand-start service and does not start it during install or at boot, so
   inserted disks are not parsed at SYSTEM by default; `btrfs mount` stays
