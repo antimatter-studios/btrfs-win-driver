@@ -174,8 +174,7 @@ fn windows_unsafe_component(s: &str) -> bool {
         return true;
     }
     if s.chars().any(|c| {
-        (c as u32) < 0x20
-            || c == '\u{7f}'
+        c.is_control()
             || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
     }) {
         return true;
@@ -1632,6 +1631,19 @@ pub struct EntryIdentity {
     pub in_default_subvolume: bool,
 }
 
+
+/// The 4096-byte-rounded allocation size reported to Windows for a file
+/// whose untrusted metadata records `nbytes` and `file_size`. Rounding is
+/// checked so a crafted inode cannot overflow and abort the process; a value
+/// too large to round saturates at the largest representable 4096-byte
+/// multiple.
+pub fn allocation_size(file_size: u64, nbytes: u64) -> u64 {
+    file_size
+        .max(nbytes)
+        .checked_next_multiple_of(4096)
+        .unwrap_or(!4095u64)
+}
+
 #[cfg(not(all(windows, feature = "mount")))]
 fn run_impl(_mount: Mount, _mount_point: &str) -> Result<()> {
     bail!("btrfs: a WinFsp mount needs Windows and a build with --features mount")
@@ -1824,7 +1836,7 @@ mod winfsp_adapter {
         info.file_size = if inode.is_dir() { 0 } else { inode.size };
         // nbytes is what the file occupies on disk; zero for one stored
         // inline in its extent item, which Windows reads as "no space".
-        info.allocation_size = inode.nbytes.max(info.file_size).next_multiple_of(4096);
+        info.allocation_size = super::allocation_size(info.file_size, inode.nbytes);
         info.creation_time = unix_to_filetime(inode.otime.sec, inode.otime.nsec);
         info.last_access_time = unix_to_filetime(inode.atime.sec, inode.atime.nsec);
         info.last_write_time = unix_to_filetime(inode.mtime.sec, inode.mtime.nsec);
@@ -2828,6 +2840,37 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
             assert!(!shown.contains('\\'), "escaped name still splits on backslash: {shown}");
+            assert_eq!(name_from_represented(&shown).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn allocation_rounding_saturates_without_overflow() {
+        assert_eq!(super::allocation_size(0, 0), 0);
+        assert_eq!(super::allocation_size(1, 0), 4096);
+        assert_eq!(super::allocation_size(4096, 0), 4096);
+        let huge = super::allocation_size(u64::MAX, u64::MAX);
+        assert_eq!(huge, !4095u64);
+        assert_eq!(huge % 4096, 0);
+    }
+
+    #[test]
+    fn terminal_control_characters_are_escaped() {
+        for name in [
+            b"\x1b[31mred".as_slice(),
+            b"line\r\nbreak",
+            b"c1-\xc2\x9b31m",
+        ] {
+            let shown = represented_name(name);
+            assert!(
+                shown.starts_with(RAW_NAME_PREFIX),
+                "terminal control name {:?} was not escaped: {shown}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(
+                !shown.chars().any(char::is_control),
+                "escaped name still contains a control character: {shown}"
+            );
             assert_eq!(name_from_represented(&shown).as_deref(), Some(name));
         }
     }

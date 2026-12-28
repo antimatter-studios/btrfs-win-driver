@@ -245,10 +245,23 @@ fn cmd_cat(img: &ImgArg, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
+/// The most bytes `btrfs write` accepts on stdin before refusing the write.
+const MAX_STDIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read stdin up to `limit` bytes, refusing anything longer rather than
+/// buffering an unbounded stream.
+fn read_stdin_bounded<R: std::io::Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();
-    std::io::stdin().read_to_end(&mut data)?;
+    reader.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        anyhow::bail!("stdin is larger than the {limit}-byte limit");
+    }
+    Ok(data)
+}
+
+fn cmd_write(img: &ImgArg, path: &str, offset: u64) -> Result<()> {
+    let data = read_stdin_bounded(std::io::stdin().lock(), MAX_STDIN_BYTES)?;
     let mut m =
         open_rw(img).with_context(|| format!("opening {} for writing", img.image.display()))?;
     let target = m

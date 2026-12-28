@@ -248,6 +248,24 @@ fn the_published_wingetcreate_submits_the_version() {
 }
 
 #[test]
+fn a_token_that_is_not_a_safe_argv_value_is_refused() {
+    for (name, token) in [
+        ("leading-dash", "--submit"),
+        ("space", "two tokens"),
+        ("newline", "first\nsecond"),
+        ("quote", "token\"quote"),
+    ] {
+        let case = Case {
+            token,
+            ..Case::default()
+        };
+        let s = submit(&format!("token-{name}"), case);
+        s.assert_refused("WINGET_TOKEN");
+        assert!(!s.said().contains(token), "the refused token is printed: {}", s.said());
+    }
+}
+
+#[test]
 fn a_wingetcreate_that_is_not_the_published_one_never_runs() {
     let case = Case {
         served: TAMPERED,

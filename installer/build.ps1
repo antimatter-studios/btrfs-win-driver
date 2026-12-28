@@ -231,7 +231,7 @@ if ($actual -ne $WinFspSha256) {
 # publisher made it.
 $signature = Get-AuthenticodeSignature $winFspMsi
 $signer = $signature.SignerCertificate.Subject
-if ($signature.Status -ne 'Valid' -or $signer -notmatch 'O="?Navimatics') {
+if ($signature.Status -ne 'Valid' -or $signer -notmatch '(?:^|,\s*)O="?Navimatics(?=[\s,"]|$)[^,"]*"?(?:,|$)') {
     throw "WinFsp MSI signature is $($signature.Status), signed by '$signer'; expected a valid one from Navimatics."
 }
 Write-Host "WinFsp $WinFspVersion verified: SHA256 $actual, signed by $signer"
