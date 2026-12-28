@@ -153,7 +153,8 @@ fn the_auto_mount_watcher_is_opt_in_and_not_started_by_the_installer() {
     );
     let script = read("installer/Mount-Btrfs.ps1");
     assert!(
-        script.contains("'mount'") && script.contains("$btrfsExe"),
+        script.contains("@('mount', $ImagePath, '--drive', $DriveLetter)")
+            && script.contains("& $exePath @args"),
         "Mount-Btrfs.ps1 no longer runs `btrfs mount` on demand"
     );
 }
