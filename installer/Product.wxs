@@ -71,9 +71,14 @@
           argument, enters Windows-service mode and registers with SCM under
           this name. Account=LocalSystem because the watcher signals
           WinFsp.Launcher (which expects an elevated caller) and needs to
-          resolve volume devices in any session. Start=auto so it comes up
-          at boot. <ServiceControl> guarantees stop+remove on uninstall and
-          major-upgrade.
+          resolve volume devices in any session.
+
+          Auto-mount is opt-in (#55): Start=demand and the installer does not
+          start the service, so a freshly installed or rebooted machine
+          parses no inserted disk as SYSTEM until the user starts the watcher
+          locally (`sc start BtrfsWatcher` or the `btrfs watch` shortcut).
+          `btrfs mount` remains the on-demand manual path. <ServiceControl>
+          guarantees stop+remove on uninstall and major-upgrade.
 
           WiX 7 note: <ServiceInstall> + <ServiceControl> are direct
           children of <Component>, not nested inside <File> (the WiX 4/5
@@ -83,9 +88,9 @@
             Id="BtrfsWatcherSvc"
             Type="ownProcess"
             Name="BtrfsWatcher"
-            DisplayName="btrfs-win-driver auto-mount watcher"
-            Description="Watches for btrfs volumes plugging in and asks WinFsp.Launcher to mount them in the active user session."
-            Start="auto"
+            DisplayName="btrfs-win-driver auto-mount watcher (opt-in)"
+            Description="Watches for btrfs volumes plugging in and asks WinFsp.Launcher to mount them in the active user session when started."
+            Start="demand"
             ErrorControl="normal"
             Account="LocalSystem"
             Vital="yes"
@@ -93,7 +98,6 @@
         <ServiceControl
             Id="BtrfsWatcherSvcCtl"
             Name="BtrfsWatcher"
-            Start="install"
             Stop="both"
             Remove="both"
             Wait="yes" />
@@ -135,9 +139,9 @@
 
          WinFsp.Launcher reads HKLM\SOFTWARE\WinFsp\Services\<class>\… to find
          out how to spawn FS-mount helpers. We register the `btrfs-mount` class
-         here so BtrfsWatcher (and ad-hoc CLI users) can ask the launcher to
-         spawn the `mount %2 [drive %1]` invocation on demand (see CommandLine
-         below for the literal template).
+         here so BtrfsWatcher (when the user opts in to auto-mount) and ad-hoc
+         CLI users can ask the launcher to spawn the `mount %2 [drive %1]`
+         invocation on demand (see CommandLine below for the literal template).
 
          CommandLine template:
            %1 -> drive letter argument
@@ -147,7 +151,8 @@
          Credentials=0 -> no per-call auth handshake (FS doesn't need creds).
          Security DACL D:P(A;;RPWPLC;;;SY)(A;;RPWPLC;;;BA) -> only SYSTEM
            and administrators can Start/Stop/List. The watcher service runs
-           as LocalSystem; users mount directly with `btrfs mount`.
+           as LocalSystem only when started; users mount directly with
+           `btrfs mount`.
 
          The Burn bundle (Bundle.wxs) chains the WinFsp MSI ahead of this one,
          so the WinFsp.Launcher service is up by the time these registry
@@ -263,7 +268,7 @@
         <Shortcut
             Id="WatchShortcut"
             Name="btrfs watch service"
-            Description="Run the btrfs watch service in a console (Ctrl-C to stop)."
+            Description="Start auto-mount on demand in a console (Ctrl-C to stop)."
             Target="[INSTALLFOLDER]btrfs.exe"
             Arguments="watch"
             WorkingDirectory="INSTALLFOLDER"

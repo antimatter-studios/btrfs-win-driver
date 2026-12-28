@@ -99,12 +99,19 @@ running a newer WinFsp don't get downgraded.
 - Registers the `btrfs-mount` WinFsp launcher class. Only SYSTEM and
   Built-in Administrators can start, stop or query its instances; normal
   users run `btrfs mount` directly.
+- Installs the `BtrfsWatcher` service as demand-start (`Start="demand"`)
+  and does not start it during install or at boot. Background auto-mount is
+  opt-in: start `BtrfsWatcher` (or run the **btrfs watch service** shortcut)
+  locally when you need it, so inserted disks are not parsed as SYSTEM by
+  default; `btrfs mount` and **Mount btrfs image...** remain the on-demand
+  path.
 - Adds Explorer right-click "Mount as btrfs" on `.img` files (via
   `HKCR\SystemFileAssociations\.img\shell\MountAsBtrfs` — non-destructive;
   the built-in Disk Management "Mount" verb keeps working for VHD/ISO).
 - Adds two Start Menu shortcuts under "btrfs-win-driver":
   - **Mount btrfs image...** — file picker → `btrfs mount`.
-  - **btrfs watch service** — runs `btrfs watch` in a console.
+  - **btrfs watch service** — starts auto-mount on demand, running
+    `btrfs watch` in a console.
 - Cleans up everything on uninstall.
 
 ## What the bundle does

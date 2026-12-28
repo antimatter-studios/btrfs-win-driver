@@ -118,9 +118,10 @@ enum Cmd {
         img: ImgArg,
         path: String,
     },
-    /// Foreground auto-mount watcher (development).
+    /// Foreground auto-mount watcher (opt-in on-demand).
     Watch,
-    /// SCM service variant -- started by `sc start BtrfsWatcher`.
+    /// SCM service variant -- start locally with `sc start BtrfsWatcher`
+    /// (installed demand-start, not started by the installer).
     /// A build without the `service` feature returns an error.
     #[cfg(windows)]
     Service,
