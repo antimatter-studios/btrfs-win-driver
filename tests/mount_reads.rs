@@ -10,7 +10,7 @@
 
 mod common;
 
-use btrfs_win_driver::mount::Mount;
+use btrfs_win_driver::mount::{name_from_represented, represented_name, windows_listing_names, Mount};
 use common::{fixture, mount};
 use fs_btrfs::Error;
 
@@ -630,4 +630,80 @@ fn a_single_device_image_keeps_its_cli_output_and_path() {
     let cat = run(&["cat", "{PATH}", "/small.txt"], &[image.as_path()]);
     assert!(cat.status.success(), "btrfs cat failed");
     assert_eq!(cat.stdout, b"hello btrfs");
+}
+
+
+/// Names that are unsafe on Windows (backslash, invalid punctuation, reserved
+/// device names, trailing dot/space) are escaped reversibly so the entry is
+/// listed and addressable, and a long non-UTF-8 name does not make its
+/// siblings unlistable.
+#[test]
+fn unsafe_and_long_names_are_listed_and_addressable() {
+    let m = mount();
+    let names: Vec<Vec<u8>> = m
+        .children(b"/compressed/names")
+        .expect("list /compressed/names")
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let long = {
+        let mut n = b"long-".to_vec();
+        n.extend(std::iter::repeat_n(0xff, 126));
+        n
+    };
+    for name in [
+        b"short.txt".as_slice(),
+        b"back\\slash.txt",
+        b"colon:name.txt",
+        b"CON",
+        b"trailing.",
+        long.as_slice(),
+    ] {
+        assert!(names.iter().any(|got| got == name), "missing {:?}", String::from_utf8_lossy(name));
+    }
+    assert_eq!(
+        m.read_path("/compressed/names/back\\slash.txt").expect("read backslash name"),
+        b"backslash entry"
+    );
+    let escaped = represented_name(b"back\\slash.txt");
+    assert!(escaped.starts_with("%btrfs-raw-"));
+    assert_eq!(
+        name_from_represented(&escaped).as_deref(),
+        Some(b"back\\slash.txt".as_slice())
+    );
+    for name in &names {
+        let shown = represented_name(name);
+        assert_eq!(name_from_represented(&shown).as_ref(), Some(name));
+    }
+    let listed = windows_listing_names(names.iter().map(Vec::as_slice));
+    assert!(listed.iter().any(|n| n == "short.txt"), "{listed:?}");
+    assert!(
+        !listed.iter().any(|n| n.starts_with(represented_name(&long).as_str())),
+        "a name over Windows's limit must be skipped, not fail the directory: {listed:?}"
+    );
+    assert_eq!(
+        listed.iter().filter(|n| n.starts_with("%btrfs-raw-")).count(),
+        4,
+        "four representable escaped names: {listed:?}"
+    );
+}
+
+/// A crafted symlink chain cannot make resolution walk an unbounded number of
+/// components or expand an unbounded target length.
+#[test]
+fn a_crafted_symlink_chain_is_bounded() {
+    let m = mount();
+    let err = match m.resolve(b"/compressed/chain/component-link-00") {
+        Ok(_) => panic!("a chain over the total component limit is refused"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::UnsupportedFeature(_)), "{err:?}");
+    assert!(err.to_string().contains("component"), "{err}");
+
+    let err = match m.resolve(b"/compressed/chain/bytes-link-00") {
+        Ok(_) => panic!("a chain over the total expanded byte limit is refused"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::UnsupportedFeature(_)), "{err:?}");
+    assert!(err.to_string().contains("bytes") || err.to_string().contains("length"), "{err}");
 }

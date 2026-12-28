@@ -165,16 +165,43 @@ pub struct Child {
 /// The prefix that marks a directory entry name in its escaped form.
 pub const RAW_NAME_PREFIX: &str = "%btrfs-raw-";
 
+/// Whether a valid UTF-8 name cannot be used unchanged as a Windows path
+/// component: a control character or one of Windows's invalid name
+/// characters, a trailing dot or space Windows would trim, or a reserved
+/// device name such as `CON` or `LPT1`.
+fn windows_unsafe_component(s: &str) -> bool {
+    if s.starts_with(RAW_NAME_PREFIX) {
+        return true;
+    }
+    if s.chars().any(|c| {
+        (c as u32) < 0x20
+            || c == '\u{7f}'
+            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return true;
+    }
+    if s.ends_with(' ') || s.ends_with('.') {
+        return true;
+    }
+    let base = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && matches!(base.as_bytes()[3], b'1'..=b'9'))
+}
+
 /// The documented Windows and CLI representation of a directory entry
-/// name. Valid UTF-8 that does not start with [`RAW_NAME_PREFIX`] is
-/// unchanged; every other name is [`RAW_NAME_PREFIX`] followed by every
-/// stored byte in lowercase hexadecimal. The encoding is reversible and
-/// collision-free, including for a valid UTF-8 name that already starts
-/// with the prefix: that name is escaped too, so its represented form
+/// name. Valid UTF-8 that is safe as a Windows path component and does not
+/// start with [`RAW_NAME_PREFIX`] is unchanged; every other name is
+/// [`RAW_NAME_PREFIX`] followed by every stored byte in lowercase
+/// hexadecimal. The encoding is reversible and collision-free, including
+/// for valid UTF-8 names that start with the prefix, contain a backslash
+/// or another Windows-invalid character, end in a dot or space, or are a
+/// Windows device name: those are escaped too, so their represented form
 /// always starts with the prefix followed by hex.
 pub fn represented_name(name: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(name) {
-        if !s.starts_with(RAW_NAME_PREFIX) {
+        if !windows_unsafe_component(s) {
             return s.to_string();
         }
     }
@@ -228,6 +255,18 @@ pub fn windows_listing_name(name: &[u8]) -> std::result::Result<String, String> 
         ));
     }
     Ok(shown)
+}
+
+/// The represented names a Windows directory listing can carry, skipping
+/// any single entry whose representation exceeds Windows's 255-unit
+/// component limit so one long non-UTF-8 name cannot fail its siblings.
+pub fn windows_listing_names<'a>(
+    names: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<String> {
+    names
+        .into_iter()
+        .filter_map(|name| windows_listing_name(name).ok())
+        .collect()
 }
 
 /// One member of a multi-device Btrfs pool, as its own superblock
@@ -1071,15 +1110,28 @@ impl Mount {
     /// absolute link target starts again at the volume root, a relative
     /// one beside the link, and a target that climbs above the root or
     /// dangles is not found rather than clamped to another file. More
-    /// than 40 links in one path is refused as a loop. The returned
-    /// target names the tree its inode belongs to; read it through
+    /// than 40 links in one path is refused as a loop, and the total
+    /// components and expanded path length are bounded so a crafted
+    /// image cannot make resolution expensive. The returned target
+    /// names the tree its inode belongs to; read it through
     /// `target.fs(&mount.fs)`.
     pub fn resolve(&self, path: &[u8]) -> fs_btrfs::Result<PathTarget> {
         use std::collections::VecDeque;
-        // The directories already resolved, component by component, and the
-        // components still to walk. `..` pops a directory and may not pop
-        // past the root, so a link target cannot escape the volume.
+        // Every resolved component is looked up once in the directory that
+        // holds it, rather than re-resolving the whole prefix each time.
+        // `..` pops a directory and may not pop past the root, so a link
+        // target cannot escape the volume. The limits bound the total work
+        // of a crafted chain or target.
         const MAX_SYMLINKS: usize = 40;
+        const MAX_COMPONENTS: usize = 1024;
+        const MAX_EXPANDED_BYTES: usize = 64 * 1024;
+        if path.len() > MAX_EXPANDED_BYTES {
+            return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                "path is {} bytes, over the {MAX_EXPANDED_BYTES}-byte resolution limit",
+                path.len()
+            )));
+        }
+        let mut expanded_bytes = path.len();
         let mut current: Vec<Vec<u8>> = Vec::new();
         let mut pending: VecDeque<Vec<u8>> = path
             .split(|&b| b == b'/')
@@ -1087,23 +1139,57 @@ impl Mount {
             .map(|c| c.to_vec())
             .collect();
         let mut followed = 0usize;
+        let mut steps = 0usize;
+        // The walk so far as (tree index, inode), and each subvolume tree
+        // crossed into; `current` holds the same names for the fallback
+        // path through a subvolume entry.
+        let mut trees: Vec<Option<Filesystem>> = Vec::new();
+        let mut walked: Vec<(Option<usize>, Inode)> = vec![(None, self.fs.root_inode()?)];
         while let Some(component) = pending.pop_front() {
+            steps += 1;
+            if steps > MAX_COMPONENTS {
+                return Err(fs_btrfs::Error::UnsupportedFeature(format!(
+                    "path exceeds the {MAX_COMPONENTS}-component resolution limit"
+                )));
+            }
             if component == b".." {
                 if current.pop().is_none() {
                     return Err(fs_btrfs::Error::NotFound);
                 }
+                walked.pop();
                 continue;
             }
             if component.contains(&0) {
                 return Err(fs_btrfs::Error::NotFound);
             }
-            let mut candidate = Vec::new();
-            for part in current.iter().chain(std::iter::once(&component)) {
-                candidate.push(b'/');
-                candidate.extend_from_slice(part);
+            let (tree_idx, inode) = walked.last().expect("the root is never popped").clone();
+            if !inode.is_dir() {
+                return Err(fs_btrfs::Error::NotADirectory);
             }
-            let target = self.fs.resolve_path_bytes(&candidate)?;
-            if !target.inode.is_symlink() {
+            if inode.ino == EMPTY_SUBVOL_DIR_OBJECTID {
+                return Err(fs_btrfs::Error::NotFound);
+            }
+            let here = match tree_idx {
+                Some(i) => trees[i].as_ref().expect("taken only at the end"),
+                None => &self.fs,
+            };
+            match here.lookup(inode.ino, &component) {
+                Ok(next) => walked.push((tree_idx, next)),
+                Err(fs_btrfs::Error::UnsupportedFeature(_)) => {
+                    // A subvolume entry: cross it with the reader's own rule.
+                    let mut candidate = Vec::new();
+                    for part in current.iter().chain(std::iter::once(&component)) {
+                        candidate.push(b'/');
+                        candidate.extend_from_slice(part);
+                    }
+                    let target = self.fs.resolve_path_bytes(&candidate)?;
+                    trees.push(target.tree);
+                    walked.push((Some(trees.len() - 1), target.inode));
+                }
+                Err(e) => return Err(e),
+            }
+            let (top_tree, top_inode) = walked.last().expect("just pushed").clone();
+            if !top_inode.is_symlink() {
                 current.push(component);
                 continue;
             }
@@ -1113,12 +1199,31 @@ impl Mount {
                     "too many levels of symbolic links".to_string(),
                 ));
             }
-            let link = target.fs(&self.fs).read_link(target.inode.ino)?;
+            let link = match top_tree {
+                Some(i) => trees[i]
+                    .as_ref()
+                    .expect("taken only at the end")
+                    .read_link(top_inode.ino)?,
+                None => self.fs.read_link(top_inode.ino)?,
+            };
             if link.is_empty() || link.contains(&0) {
                 return Err(fs_btrfs::Error::NotFound);
             }
+            expanded_bytes = expanded_bytes
+                .checked_add(link.len())
+                .filter(|&bytes| bytes <= MAX_EXPANDED_BYTES)
+                .ok_or_else(|| {
+                    fs_btrfs::Error::UnsupportedFeature(format!(
+                        "expanded path length exceeds the {MAX_EXPANDED_BYTES}-byte resolution limit"
+                    ))
+                })?;
+            // The link itself is not a directory in the walk; `..` inside
+            // its target returns to the directory that held the link.
+            walked.pop();
             if link.starts_with(b"/") {
                 current.clear();
+                walked.clear();
+                walked.push((None, self.fs.root_inode()?));
             }
             for part in link
                 .split(|&b| b == b'/')
@@ -1128,15 +1233,9 @@ impl Mount {
                 pending.push_front(part.to_vec());
             }
         }
-        let mut logical = Vec::new();
-        for part in &current {
-            logical.push(b'/');
-            logical.extend_from_slice(part);
-        }
-        if logical.is_empty() {
-            logical.push(b'/');
-        }
-        self.fs.resolve_path_bytes(&logical)
+        let (tree_idx, inode) = walked.pop().expect("the root is never popped");
+        let tree = tree_idx.map(|i| trees[i].take().expect("taken once"));
+        Ok(PathTarget { tree, inode })
     }
 
     /// The entries of the directory at `path`, `.` and `..` excluded,
@@ -2151,6 +2250,12 @@ mod winfsp_adapter {
                 .map_err(err_to_status)?;
             let mut named: Vec<(String, Inode, bool)> = Vec::with_capacity(children.len());
             for c in children {
+                // One representation over Windows's 255-unit limit is
+                // skipped so its siblings still list; `btrfs ls` and
+                // `Mount::children` still return the entry in full.
+                let Ok(shown) = super::windows_listing_name(&c.name) else {
+                    continue;
+                };
                 let writable = if !dir_writable {
                     false
                 } else if !c.subvolume {
@@ -2164,10 +2269,6 @@ mod winfsp_adapter {
                             .unwrap_or(false)
                     })
                 };
-                // A name that cannot be represented in a Windows entry
-                // is an explicit error, never silently omitted.
-                let shown = super::windows_listing_name(&c.name)
-                    .map_err(|_| winfsp::FspError::from(STATUS_OBJECT_NAME_INVALID))?;
                 named.push((shown, c.inode, writable));
             }
             named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2703,6 +2804,31 @@ mod tests {
             "%btrfs-raw-é",
         ] {
             assert_eq!(name_from_represented(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_unsafe_in_windows_paths_are_escaped_and_round_trip() {
+        for name in [
+            b"back\\slash.txt".as_slice(),
+            b"colon:name.txt",
+            b"star*?.txt",
+            b"quote\"pipe|.txt",
+            b"angle<>.txt",
+            b"trail.",
+            b"trail ",
+            b"CON",
+            b"com1.txt",
+            b"tab\tname",
+        ] {
+            let shown = represented_name(name);
+            assert!(
+                shown.starts_with(RAW_NAME_PREFIX),
+                "unsafe name {:?} was not escaped: {shown}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(!shown.contains('\\'), "escaped name still splits on backslash: {shown}");
+            assert_eq!(name_from_represented(&shown).as_deref(), Some(name));
         }
     }
 

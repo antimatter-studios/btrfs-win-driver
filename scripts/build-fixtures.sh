@@ -109,6 +109,53 @@ PY
   # A name that is not ASCII. Btrfs stores names as bytes.
   printf 'unicode name' > "$mnt/naïve-café.txt"
 
+  # Directory names with bytes Windows cannot show unchanged, and names whose
+  # representation would exceed Windows's 255 UTF-16-unit component limit.
+  # They live below /compressed so the kernel text oracle on the root listing
+  # still compares ordinary names exactly.
+  mkdir -p "$mnt/compressed/names"
+  printf 'short entry' > "$mnt/compressed/names/short.txt"
+  python3 - "$mnt/compressed/names" <<'NAMES'
+import os, sys
+base = os.fsencode(sys.argv[1])
+for name, data in [
+    (b"back\\slash.txt", b"backslash entry"),
+    (b"colon:name.txt", b"colon entry"),
+    (b"CON", b"reserved entry"),
+    (b"trailing.", b"trailing dot entry"),
+    (b"long-" + b"\xff" * 126, b"long non-utf8 entry"),
+]:
+    fd = os.open(os.path.join(base, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.write(fd, data)
+    os.close(fd)
+NAMES
+
+  # Crafted symlink chains: one exceeds the total component limit, the other
+  # exceeds the total expanded-target byte limit, while both stay well within
+  # MAX_SYMLINKS=40 and Linux's per-link PATH_MAX.
+  mkdir -p "$mnt/compressed/chain"
+  python3 - "$mnt/compressed/chain" <<'CHAINS'
+import os, sys
+base = os.fsencode(sys.argv[1])
+# 24 links, each target 12 repeats of the 255-byte name and `..`: 24*30
+# components (< component cap) but ~24*3.1 KiB of target bytes.
+long_name = b"a" * 255
+os.mkdir(os.path.join(base, long_name))
+for i in range(22, -1, -1):
+    if i == 22:
+        target = b"/small.txt"
+    else:
+        target = (long_name + b"/../") * 12 + b"bytes-link-%02d" % (i + 1)
+    os.symlink(target, os.path.join(base, b"bytes-link-%02d" % i))
+# 12 links, each target 60 repeats of `dir/..`: 12*124 components > 1024.
+for i in range(11, -1, -1):
+    if i == 11:
+        target = b"/dir/../" * 60 + b"small.txt"
+    else:
+        target = b"/dir/../" * 60 + b"compressed/chain/" + b"component-link-%02d" % (i + 1)
+    os.symlink(target, os.path.join(base, b"component-link-%02d" % i))
+CHAINS
+
   # A directory holding a name with a byte that is not valid UTF-8. Linux
   # and Btrfs allow it; Windows cannot be handed those bytes directly, so
   # the driver's listing represents it deterministically instead of
