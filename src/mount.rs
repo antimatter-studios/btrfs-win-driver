@@ -82,6 +82,16 @@ struct PartitionDevice {
 }
 
 impl PartitionDevice {
+    /// The absolute offset in the underlying source, refusing an overflow.
+    fn absolute(&self, offset: u64) -> fs_core::Result<u64> {
+        self.base.checked_add(offset).ok_or_else(|| {
+            fs_core::Error::Custom(format!(
+                "partition offset overflows u64: {} + {offset}",
+                self.base
+            ))
+        })
+    }
+
     /// `offset..offset+want` inside the partition, or the short read that
     /// says how far it got.
     fn bound(&self, offset: u64, want: usize) -> fs_core::Result<()> {
@@ -106,8 +116,9 @@ impl PartitionDevice {
 impl BlockRead for PartitionDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
         self.bound(offset, buf.len())?;
+        let absolute = self.absolute(offset)?;
         self.src
-            .read_at(self.base + offset, buf)
+            .read_at(absolute, buf)
             .map_err(fs_core::Error::Io)
     }
 
@@ -123,8 +134,9 @@ impl BlockDevice for PartitionDevice {
         }
         // A write past the partition's end would land in the next one.
         self.bound(offset, buf.len())?;
+        let absolute = self.absolute(offset)?;
         self.src
-            .write_at(self.base + offset, buf)
+            .write_at(absolute, buf)
             .map_err(fs_core::Error::Io)
     }
 
@@ -1172,11 +1184,25 @@ fn partition_extent(src: &dyn BlockSource, image: &Path, n: usize) -> Result<(u6
         bail!("--part {n} out of range (1..={})", parts.len());
     }
     let p = &parts[n - 1];
-    let base = p.start_lba * 512;
-    let len = p.num_sectors * 512;
+    let sector_size = p.sector_size;
+    if sector_size == 0 || !sector_size.is_power_of_two() {
+        bail!("partition {n} has implausible logical sector size: {sector_size}");
+    }
+    let base = p.start_lba.checked_mul(sector_size).ok_or_else(|| {
+        anyhow!(
+            "partition {n} start offset overflows u64: {} * {sector_size}",
+            p.start_lba
+        )
+    })?;
+    let len = p.num_sectors.checked_mul(sector_size).ok_or_else(|| {
+        anyhow!(
+            "partition {n} length overflows u64: {} * {sector_size}",
+            p.num_sectors
+        )
+    })?;
     let end = base
         .checked_add(len)
-        .ok_or_else(|| anyhow!("partition geometry overflows u64"))?;
+        .ok_or_else(|| anyhow!("partition {n} geometry overflows u64"))?;
     if end > src.size() {
         bail!(
             "partition {n} extends past device end: {end} > {} bytes",
