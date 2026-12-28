@@ -1836,7 +1836,7 @@ mod winfsp_adapter {
         info.file_size = if inode.is_dir() { 0 } else { inode.size };
         // nbytes is what the file occupies on disk; zero for one stored
         // inline in its extent item, which Windows reads as "no space".
-        info.allocation_size = allocation_size(info.file_size, inode.nbytes);
+        info.allocation_size = super::allocation_size(info.file_size, inode.nbytes);
         info.creation_time = unix_to_filetime(inode.otime.sec, inode.otime.nsec);
         info.last_access_time = unix_to_filetime(inode.atime.sec, inode.atime.nsec);
         info.last_write_time = unix_to_filetime(inode.mtime.sec, inode.mtime.nsec);
