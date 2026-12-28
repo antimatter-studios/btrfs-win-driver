@@ -176,3 +176,74 @@ fn the_handle_operations_revalidate_captured_identity() {
         "cleanup does not honour the tracked delete disposition and captured identity"
     );
 }
+
+#[test]
+fn installer_invokes_powershell_by_its_absolute_system_path() {
+    let product = read("installer/Product.wxs");
+    let powershell_lines: Vec<&str> = product
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("<!--"))
+        .filter(|line| line.contains("powershell.exe"))
+        .collect();
+    assert_eq!(
+        powershell_lines.len(),
+        2,
+        "Product.wxs should invoke PowerShell from exactly the context-menu verb and the Start Menu shortcut"
+    );
+    for line in &powershell_lines {
+        assert!(
+            line.contains("[WindowsFolder]System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+            "PowerShell is resolved through PATH instead of its full System32 path: {line}"
+        );
+    }
+    let context_command = product
+        .lines()
+        .find(|line| line.contains("-File &quot;[INSTALLFOLDER]Mount-Btrfs.ps1&quot; &quot;%1&quot;"))
+        .expect("Product.wxs has the .img context-menu command");
+    assert!(
+        context_command.contains("-NoProfile"),
+        "the context-menu command does not pass -NoProfile: {context_command}"
+    );
+    let shortcut_target = product
+        .lines()
+        .find(|line| line.trim_start().starts_with("Target="))
+        .expect("Product.wxs has the Start Menu shortcut target");
+    assert!(
+        shortcut_target.contains("[WindowsFolder]System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+        "the shortcut target resolves PowerShell through PATH: {shortcut_target}"
+    );
+    let shortcut_arguments = product
+        .lines()
+        .find(|line| line.contains("-NoExit") && line.contains("Mount-Btrfs.ps1"))
+        .expect("Product.wxs has the Start Menu shortcut arguments");
+    assert!(
+        shortcut_arguments.contains("-NoProfile"),
+        "the shortcut arguments do not pass -NoProfile: {shortcut_arguments}"
+    );
+    assert!(
+        !product.contains("Target=\"powershell.exe\"")
+            && !product.contains("Value=\"powershell.exe"),
+        "Product.wxs still names bare powershell.exe"
+    );
+}
+
+#[test]
+fn mount_script_does_not_resolve_btrfs_exe_through_path() {
+    let script = read("installer/Mount-Btrfs.ps1");
+    assert!(
+        !script.to_lowercase().contains("get-command"),
+        "Mount-Btrfs.ps1 still resolves btrfs.exe through PATH"
+    );
+    assert!(
+        script.contains("[string]$BtrfsExe"),
+        "Mount-Btrfs.ps1 has no explicit -BtrfsExe dev override to replace the PATH fallback"
+    );
+    assert!(
+        script.contains("$exeNextToScript = Join-Path $scriptDir 'btrfs.exe'"),
+        "Mount-Btrfs.ps1 does not resolve btrfs.exe next to itself"
+    );
+    assert!(
+        script.contains("Write-Error") && script.contains("exit 1"),
+        "Mount-Btrfs.ps1 does not fail closed when the bundled btrfs.exe is missing"
+    );
+}
