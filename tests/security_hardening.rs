@@ -91,6 +91,73 @@ fn the_mount_loads_winfsp_from_its_install_directory_before_init() {
     );
 }
 
+/// The opening tag of the named WiX element, up to its closing `/>`.
+fn element<'a>(source: &'a str, name: &str) -> &'a str {
+    let open = format!("<{name}");
+    let start = source
+        .find(&open)
+        .unwrap_or_else(|| panic!("no <{name}> element"));
+    let rest = &source[start..];
+    let end = rest
+        .find("/>")
+        .unwrap_or_else(|| panic!("<{name}> is not self-closing"));
+    &rest[..end]
+}
+
+/// The value of an attribute on an element's opening tag.
+fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let (_, after) = element.split_once(&needle)?;
+    Some(after.split_once('"')?.0)
+}
+
+/// The auto-mount watcher ran as LocalSystem and started at boot, so a
+/// newly inserted disk (or attacker-controlled image) was parsed at SYSTEM
+/// integrity without user action (#55). The first fix proposed forcing a
+/// low-privilege WinFsp `RunAs`, but WinFsp only offers non-admin accounts
+/// that cannot open raw disks. The owner decided auto-mount is triggered
+/// locally on demand, like brew: the watcher is opt-in (demand-start and not
+/// started during install), while `btrfs mount` and the Mount-Btrfs.ps1
+/// shortcuts stay the on-demand paths.
+#[test]
+fn the_auto_mount_watcher_is_opt_in_and_not_started_by_the_installer() {
+    let product = read("installer/Product.wxs");
+    let install = element(&product, "ServiceInstall");
+    assert_eq!(
+        attribute(install, "Name"),
+        Some("BtrfsWatcher"),
+        "Product.wxs no longer installs the BtrfsWatcher service"
+    );
+    assert_eq!(
+        attribute(install, "Start"),
+        Some("demand"),
+        "BtrfsWatcher must be demand-start, not auto-start, so inserted disks are not parsed by SYSTEM at boot"
+    );
+
+    let control = element(&product, "ServiceControl");
+    assert_eq!(
+        attribute(control, "Name"),
+        Some("BtrfsWatcher"),
+        "Product.wxs no longer controls the BtrfsWatcher service"
+    );
+    let start = attribute(control, "Start");
+    assert!(
+        !matches!(start, Some(value) if value.contains("install") || value == "both"),
+        "the installer starts BtrfsWatcher during install (Start={start:?}), so auto-mount is on by default"
+    );
+
+    assert!(
+        product.contains("Id=\"MountImgShortcut\"")
+            && product.contains("Mount-Btrfs.ps1"),
+        "the on-demand Mount as btrfs shortcut is gone"
+    );
+    let script = read("installer/Mount-Btrfs.ps1");
+    assert!(
+        script.contains("'mount'") && script.contains("$btrfsExe"),
+        "Mount-Btrfs.ps1 no longer runs `btrfs mount` on demand"
+    );
+}
+
 #[test]
 fn the_mount_derives_per_entry_security_and_get_security() {
     let source = read("src/mount.rs");
