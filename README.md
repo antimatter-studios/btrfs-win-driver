@@ -82,8 +82,13 @@ and tested against real filesystems. Released as a pre-release: [v0.1.1](https:/
   and addressable. A represented name that would exceed Windows's 255
   UTF-16-unit component limit is refused with an explicit error rather
   than omitted.
-- **Auto-mount.** The `BtrfsWatcher` service and `btrfs watch` declare a
-  probe window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
+- **Opt-in auto-mount.** The installer registers `BtrfsWatcher` as a
+  demand-start service and does not start it during install or at boot, so
+  inserted disks are not parsed at SYSTEM by default; `btrfs mount` stays
+  the on-demand path. When you want background auto-mount, start the
+  watcher locally (`btrfs watch`, the Start Menu shortcut, or
+  `sc start BtrfsWatcher`): the watcher and `btrfs watch` declare a probe
+  window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
   mounts on a free drive letter (read-only by default) and releases it when
   removed.
 
@@ -127,8 +132,8 @@ with sector-aligned I/O, so 4Kn drives work.
 
 A mounted volume reports a security descriptor that gives SYSTEM and
 Administrators full access and every other user read and traverse access,
-so writes on a `--rw` mount are limited to Administrators and SYSTEM. The
-automatic mount is read-only by default.
+so writes on a `--rw` mount are limited to Administrators and SYSTEM. An
+auto-mount is read-only by default.
 
 ## Install
 
@@ -139,6 +144,9 @@ The installer chains WinFsp if it is missing, puts `btrfs.exe` and
 `Mount-Btrfs.ps1` in `C:\Program Files\btrfs-win-driver\`, and adds a
 **Mount as btrfs** verb to `.img` files in Explorer. Its WinFsp launcher
 class can be started, stopped or queried only by SYSTEM and Administrators.
+The `BtrfsWatcher` auto-mount service is installed demand-start and is not
+started by the installer or at boot; start it locally when you want
+auto-mount.
 
 ## Build
 
