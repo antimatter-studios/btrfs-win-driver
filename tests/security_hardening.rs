@@ -315,3 +315,107 @@ fn mount_script_does_not_resolve_btrfs_exe_through_path() {
         "Mount-Btrfs.ps1 does not fail closed when the bundled btrfs.exe is missing"
     );
 }
+
+#[test]
+fn persistent_acls_are_not_advertised_when_changes_cannot_be_stored() {
+    let source = read("src/mount.rs");
+    assert!(
+        !source.contains(".persistent_acls(true)"),
+        "the mount advertises persistent_acls although set_security refuses to store a DACL"
+    );
+}
+
+#[test]
+fn the_service_gets_an_explicit_restrictive_sddl() {
+    let product = read("installer/Product.wxs");
+    let service = element(&product, "ServiceInstall");
+    assert_eq!(
+        attribute(service, "Name"),
+        Some("BtrfsWatcher"),
+        "Product.wxs no longer installs BtrfsWatcher"
+    );
+    let sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+    assert!(
+        product.contains(sddl),
+        "Product.wxs does not set the restrictive service SDDL {sddl}"
+    );
+    assert!(
+        !product.contains("D:P(A;;GA;;;WD)"),
+        "Product.wxs still grants Everyone access to a service"
+    );
+    assert!(
+        product.contains("sc.exe sdset BtrfsWatcher"),
+        "the installer does not apply the service SDDL with sc.exe sdset"
+    );
+    assert!(
+        product.contains("Id=\"SetBtrfsWatcherServiceSddl\""),
+        "Product.wxs has no custom action applying the service SDDL"
+    );
+    let sequence = product
+        .split_once("<InstallExecuteSequence>")
+        .expect("Product.wxs has no InstallExecuteSequence for the service SDDL")
+        .1;
+    let custom = sequence
+        .split_once("Action=\"SetBtrfsWatcherServiceSddl\"")
+        .expect("the service SDDL custom action is not scheduled")
+        .0;
+    assert!(
+        custom.contains("After=\"InstallServices\""),
+        "the service SDDL custom action must run after the service is installed"
+    );
+}
+
+#[test]
+fn the_installer_signer_check_is_anchored_to_the_organization_rdn() {
+    let build = read("installer/build.ps1");
+    assert!(
+        !build.contains("'O=\"?Navimatics'"),
+        "build.ps1 still uses the unanchored signer prefix regex"
+    );
+    let strict = r##"(?:^|,\s*)O="?Navimatics(?=[\s,"]|$)[^,"]*"?(?:,|$)"##;
+    assert!(
+        build.contains(strict),
+        "build.ps1 does not match Navimatics only as the complete O RDN: {strict}"
+    );
+    assert!(
+        build.contains("-notmatch"),
+        "build.ps1 does not apply the signer regex"
+    );
+}
+
+#[test]
+fn metadata_rounding_uses_checked_arithmetic() {
+    let source = read("src/mount.rs");
+    assert!(
+        !source.contains(".next_multiple_of(4096)"),
+        "untrusted metadata still reaches an unchecked next_multiple_of that panics on overflow"
+    );
+    assert!(
+        source.contains("checked_next_multiple_of(4096)"),
+        "the allocation-size rounding does not use checked_next_multiple_of"
+    );
+}
+
+#[test]
+fn cli_write_bounds_stdin_reads() {
+    use std::fs::File;
+    use std::process::{Command, Stdio};
+
+    let path = std::env::temp_dir().join(format!("btrfs-stdin-bound-{}.bin", std::process::id()));
+    let file = File::create(&path).expect("create sparse stdin input");
+    file.set_len(64 * 1024 * 1024 + 1).expect("size sparse input");
+    drop(file);
+    let input = File::open(&path).expect("open sparse stdin input");
+    let out = Command::new(env!("CARGO_BIN_EXE_btrfs"))
+        .args(["write", "/missing.img", "/x"])
+        .stdin(Stdio::from(input))
+        .output()
+        .expect("run btrfs write");
+    let _ = std::fs::remove_file(&path);
+    assert!(!out.status.success(), "btrfs write unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("stdin") && (stderr.contains("limit") || stderr.contains("bound") || stderr.contains("large")),
+        "btrfs write did not refuse stdin over its bound before opening the image: {stderr}"
+    );
+}

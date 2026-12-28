@@ -2833,6 +2833,27 @@ mod tests {
     }
 
     #[test]
+    fn terminal_control_characters_are_escaped() {
+        for name in [
+            b"\x1b[31mred".as_slice(),
+            b"line\r\nbreak",
+            b"c1-\xc2\x9b31m",
+        ] {
+            let shown = represented_name(name);
+            assert!(
+                shown.starts_with(RAW_NAME_PREFIX),
+                "terminal control name {:?} was not escaped: {shown}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(
+                !shown.chars().any(char::is_control),
+                "escaped name still contains a control character: {shown}"
+            );
+            assert_eq!(name_from_represented(&shown).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
     fn a_representation_over_windows_limit_is_an_explicit_error() {
         let fits = vec![0xff; 122];
         assert_eq!(windows_listing_name(&fits).expect("255 UTF-16 units fits").len(), 255);
