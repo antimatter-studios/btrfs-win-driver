@@ -25,6 +25,13 @@ if [ -z "${WINGET_TOKEN:-}" ]; then
     exit 0
 fi
 
+# The token is handed to wingetcreate as an argv value. Reject anything that
+# could split into another argument or look like an option, without echoing it.
+if ! [[ "$WINGET_TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || [[ "$WINGET_TOKEN" == -* ]]; then
+    echo "::error::WINGET_TOKEN is not a safe single argv value: expected ASCII letters, digits and ._~+/=-, not starting with -" >&2
+    exit 1
+fi
+
 fetch() { curl -sSL --retry 5 --retry-all-errors --retry-delay 2 "$@"; }
 
 work="$(mktemp -d ./wingetcreate.XXXXXX)"

@@ -292,5 +292,20 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/antimatter-studios/btrfs-win-driver" />
     <Property Id="ARPHELPLINK" Value="https://winfsp.dev/" />
 
+    <!--
+      The SCM gives a new service a permissive default DACL. Set an explicit
+      protected DACL that keeps service control to SYSTEM and administrators.
+    -->
+    <CustomAction
+        Id="SetBtrfsWatcherServiceSddl"
+        Directory="System64Folder"
+        ExeCommand="sc.exe sdset BtrfsWatcher &quot;D:P(A;;GA;;;SY)(A;;GA;;;BA)&quot;"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+    <InstallExecuteSequence>
+      <Custom After="InstallServices" Action="SetBtrfsWatcherServiceSddl" Condition="NOT Installed" />
+    </InstallExecuteSequence>
+
   </Package>
 </Wix>
