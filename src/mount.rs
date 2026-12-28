@@ -1358,7 +1358,7 @@ pub fn parse_posix_acl(bytes: &[u8]) -> Result<PosixAcl, String> {
     if bytes.len() < 4 + 3 * 8 {
         return Err(format!("POSIX ACL is {} bytes, shorter than three entries", bytes.len()));
     }
-    if (bytes.len() - 4) % 8 != 0 {
+    if !(bytes.len() - 4).is_multiple_of(8) {
         return Err("POSIX ACL has a partial entry".to_string());
     }
     let version = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
