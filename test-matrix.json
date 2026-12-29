@@ -1045,6 +1045,68 @@
           "expect_serial": "8B41-F7C2"
         }
       ]
+    },
+    "win-mount-md-raid-ro": {
+      "status": "pending",
+      "image": "btrfs-md-1.img",
+      "_attempts": [],
+      "_notes": "A Linux md RAID1 volume mounted read-only through WinFsp: the root listing and a 3 MiB ranged read both match the kernel-built content, proving the md/LVM layer is resolved on Windows.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-md-1.img",
+          "dest": "{vm.workdir}/btrfs-md-1.img"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow",
+          "expect_count": "19",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/pattern.bin",
+          "expect_content": "__none__",
+          "expect_size": "3145728",
+          "expect_sha256": "ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9",
+          "drive": "Z"
+        }
+      ]
+    },
+    "win-mount-lvm-ro": {
+      "status": "pending",
+      "image": "btrfs-lvm.img",
+      "_attempts": [],
+      "_notes": "A Linux LVM logical volume mounted read-only through WinFsp: the root listing and a 3 MiB ranged read both match the kernel-built content, proving the md/LVM layer is resolved on Windows.",
+      "recipe": [
+        {
+          "op": "build-btrfs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/btrfs-lvm.img",
+          "dest": "{vm.workdir}/btrfs-lvm.img"
+        },
+        {
+          "op": "win-ls-via-mount",
+          "path": "/",
+          "expect_names_csv": ".,..,small.txt,empty.txt,pattern.bin,dir,manyentries,link-to-small,dangling-link,link-to-dir,link-to-subvol,link-to-nocow,escaping-link,naïve-café.txt,raw-names,compressed,subvol,snap,nocow",
+          "expect_count": "19",
+          "drive": "Z"
+        },
+        {
+          "op": "win-cat-via-mount",
+          "path": "/pattern.bin",
+          "expect_content": "__none__",
+          "expect_size": "3145728",
+          "expect_sha256": "ccede7c5733fbd7c02c5595c4cb604eec44d92694f6416221807694bb00de2a9",
+          "drive": "Z"
+        }
+      ]
     }
   }
 }
