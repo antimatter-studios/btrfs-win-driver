@@ -9,7 +9,7 @@
 # two would agree with each other while disagreeing with every real
 # volume.
 #
-# Four fixtures are built:
+# Fixtures built:
 #
 # - btrfs-content.img: one 300 MiB single-device volume.
 # - btrfs-pool-1.img + btrfs-pool-2.img: a two-device pool with RAID1
@@ -20,6 +20,13 @@
 #   with mdadm metadata, carrying the same deliberate Btrfs content.
 # - btrfs-lvm.img: a disk holding an LVM physical volume, volume group
 #   and logical volume with the same deliberate Btrfs content.
+# - btrfs-partitioned-md.img: a GPT disk whose two Linux partitions are
+#   the members of an md RAID1 array carrying the same Btrfs content.
+# - btrfs-partitioned-lvm.img: a GPT disk with a plain Btrfs partition
+#   beside an LVM PV/VG/LV partition, both carrying the same content.
+# - btrfs-unsupported-layer.img: a GPT disk whose Linux partition holds
+#   an LVM physical volume with no volume group, so the layer is named
+#   as unsupported rather than reported as a Btrfs superblock error.
 #
 # WHAT IT NEEDS. mkfs.btrfs and btrfs (btrfs-progs), mdadm, lvm2 and
 # root, to loop-mount the images and populate them. That means Linux:
@@ -39,8 +46,11 @@ POOL2="$OUT/btrfs-pool-2.img"
 MD1="$OUT/btrfs-md-1.img"
 MD2="$OUT/btrfs-md-2.img"
 LVMIMG="$OUT/btrfs-lvm.img"
+PMDIMG="$OUT/btrfs-partitioned-md.img"
+PLVMIMG="$OUT/btrfs-partitioned-lvm.img"
+UNSUPIMG="$OUT/btrfs-unsupported-layer.img"
 
-for tool in mkfs.btrfs btrfs python3 chattr lsattr losetup mdadm pvcreate vgcreate lvcreate; do
+for tool in mkfs.btrfs btrfs python3 chattr lsattr losetup mdadm pvcreate vgcreate lvcreate sfdisk; do
   command -v "$tool" >/dev/null || {
     echo "build-fixtures.sh: $tool not found. Install btrfs-progs, e2fsprogs, util-linux, mdadm and lvm2 (Linux); this cannot run on macOS." >&2
     exit 1
@@ -345,6 +355,108 @@ losetup -d "$LVM_LOOP"
 LVM_LOOP=""
 trap - EXIT
 
+# --- the partitioned md RAID1 fixture ----------------------------------
+
+rm -f "$PMDIMG"
+PMD_LOOP=""
+PMD_ARRAY="/dev/md/btrfspmd"
+cleanup_partitioned_md() {
+  if [ -n "$PMD_ARRAY" ]; then
+    mdadm --stop "$PMD_ARRAY" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$PMD_LOOP" ]; then
+    losetup -d "$PMD_LOOP" 2>/dev/null || true
+  fi
+}
+trap cleanup_partitioned_md EXIT
+
+# One 300 MiB GPT disk with two 140 MiB Linux partitions; the partitions
+# are the two RAID1 members, so the array exists only behind the partition
+# table.
+truncate -s 300M "$PMDIMG"
+printf 'label: gpt\n, 140M, L\n, 140M, L\n' | sfdisk --quiet "$PMDIMG"
+PMD_LOOP=$(losetup --find --show --partscan "$PMDIMG")
+for _ in $(seq 1 50); do [ -b "${PMD_LOOP}p1" ] && [ -b "${PMD_LOOP}p2" ] && break; sleep 0.1; done
+mdadm --create "$PMD_ARRAY" --run --metadata=1.2 --level=raid1 --raid-devices=2 \
+  --bitmap=none "${PMD_LOOP}p1" "${PMD_LOOP}p2"
+mkfs.btrfs -q -L MDPART "$PMD_ARRAY"
+PMD_MNT=$(mktemp -d)
+mount "$PMD_ARRAY" "$PMD_MNT"
+populate "$PMD_MNT"
+umount "$PMD_MNT"
+rmdir "$PMD_MNT"
+mdadm --stop "$PMD_ARRAY"
+PMD_ARRAY=""
+losetup -d "$PMD_LOOP"
+PMD_LOOP=""
+trap - EXIT
+
+# --- the partitioned LVM fixture ---------------------------------------
+
+rm -f "$PLVMIMG"
+PLVM_LOOP=""
+PLVM_VG="btrfspartvg"
+PLVM_LV="btrfspartlv"
+cleanup_partitioned_lvm() {
+  lvchange -an "$PLVM_VG/$PLVM_LV" 2>/dev/null || true
+  vgchange -an "$PLVM_VG" 2>/dev/null || true
+  if [ -n "$PLVM_LOOP" ]; then
+    losetup -d "$PLVM_LOOP" 2>/dev/null || true
+  fi
+}
+trap cleanup_partitioned_lvm EXIT
+
+# A 320 MiB GPT disk: partition 1 is a plain Btrfs filesystem and partition
+# 2 is an LVM PV/VG/LV holding another. Both carry the deliberate content,
+# so a test can select either partition by number and compare with the
+# single-device fixture.
+truncate -s 320M "$PLVMIMG"
+printf 'label: gpt\n, 140M, L\n, 150M, L\n' | sfdisk --quiet "$PLVMIMG"
+PLVM_LOOP=$(losetup --find --show --partscan "$PLVMIMG")
+for _ in $(seq 1 50); do [ -b "${PLVM_LOOP}p1" ] && [ -b "${PLVM_LOOP}p2" ] && break; sleep 0.1; done
+mkfs.btrfs -q -L PARTTEST "${PLVM_LOOP}p1"
+PLVM_MNT=$(mktemp -d)
+mount "${PLVM_LOOP}p1" "$PLVM_MNT"
+populate "$PLVM_MNT"
+umount "$PLVM_MNT"
+pvcreate -ff -y "${PLVM_LOOP}p2" >/dev/null
+vgcreate -y "$PLVM_VG" "${PLVM_LOOP}p2" >/dev/null
+lvcreate -y -L 110M -n "$PLVM_LV" "$PLVM_VG" >/dev/null
+PLVM_DEV="/dev/$PLVM_VG/$PLVM_LV"
+mkfs.btrfs -q -L LVMPART "$PLVM_DEV"
+mount "$PLVM_DEV" "$PLVM_MNT"
+populate "$PLVM_MNT"
+umount "$PLVM_MNT"
+rmdir "$PLVM_MNT"
+lvchange -an "$PLVM_VG/$PLVM_LV"
+vgchange -an "$PLVM_VG"
+losetup -d "$PLVM_LOOP"
+PLVM_LOOP=""
+trap - EXIT
+
+# --- the unsupported-layer fixture -------------------------------------
+
+rm -f "$UNSUPIMG"
+UNSUP_LOOP=""
+cleanup_unsupported() {
+  if [ -n "$UNSUP_LOOP" ]; then
+    losetup -d "$UNSUP_LOOP" 2>/dev/null || true
+  fi
+}
+trap cleanup_unsupported EXIT
+
+# A 64 MiB GPT disk with one LVM physical volume partition and no volume
+# group: the walker refuses it as an unclaimed physical volume, which the
+# driver reports as an unsupported disk layer.
+truncate -s 64M "$UNSUPIMG"
+printf 'label: gpt\n, 60M, L\n' | sfdisk --quiet "$UNSUPIMG"
+UNSUP_LOOP=$(losetup --find --show --partscan "$UNSUPIMG")
+for _ in $(seq 1 50); do [ -b "${UNSUP_LOOP}p1" ] && break; sleep 0.1; done
+pvcreate -ff -y "${UNSUP_LOOP}p1" >/dev/null
+losetup -d "$UNSUP_LOOP"
+UNSUP_LOOP=""
+trap - EXIT
+
 echo "built $IMG"
 ls -la "$IMG"
 echo "built $POOL1 and $POOL2"
@@ -353,3 +465,9 @@ echo "built $MD1 and $MD2"
 ls -la "$MD1" "$MD2"
 echo "built $LVMIMG"
 ls -la "$LVMIMG"
+echo "built $PMDIMG"
+ls -la "$PMDIMG"
+echo "built $PLVMIMG"
+ls -la "$PLVMIMG"
+echo "built $UNSUPIMG"
+ls -la "$UNSUPIMG"

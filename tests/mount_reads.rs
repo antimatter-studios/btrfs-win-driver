@@ -778,6 +778,127 @@ fn an_lvm_logical_volume_opens_and_reads_the_same_as_the_single_device() {
     }
 }
 
+/// A GPT disk whose two partitions are the members of an md RAID1 array
+/// opens both as a whole disk and from one member partition selected with
+/// `--part`, read-only, matching the single-device fixture.
+#[test]
+fn a_partitioned_md_raid_disk_opens_whole_and_from_one_member_partition() {
+    let path = common::partitioned_md_fixture();
+    let single = mount();
+    for (what, m) in [
+        (
+            "whole disk",
+            Mount::open(&path, None).unwrap_or_else(|e| {
+                panic!("Mount::open on partitioned md {}: {e:#}", path.display())
+            }),
+        ),
+        (
+            "partition 1",
+            Mount::open_partition(&path, 1).unwrap_or_else(|e| {
+                panic!(
+                    "Mount::open_partition(1) on partitioned md {}: {e:#}",
+                    path.display()
+                )
+            }),
+        ),
+    ] {
+        assert_eq!(m.label(), "MDPART", "{what}");
+        assert!(!m.is_writable(), "partitioned md {what} is read-only by default");
+        assert_eq!(
+            names(&m, "/"),
+            names(&single, "/"),
+            "partitioned md {what} lists a different root"
+        );
+        for file in ["/small.txt", "/pattern.bin", "/dir/nested/deep/leaf.txt"] {
+            assert_eq!(
+                m.read_path(file).unwrap_or_else(|e| panic!("md {what} read {file}: {e}")),
+                single
+                    .read_path(file)
+                    .unwrap_or_else(|e| panic!("single read {file}: {e}")),
+                "partitioned md {what} read of {file} differs"
+            );
+        }
+    }
+    let rw = match Mount::open_rw(&path, None) {
+        Ok(_) => panic!("partitioned md must refuse --rw"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(rw.contains("md array"), "rw refusal must name the md layer: {rw}");
+    assert!(rw.contains("read-only"), "rw refusal must say read-only: {rw}");
+}
+
+/// A GPT disk with a plain Btrfs partition beside an LVM PV/VG/LV partition
+/// opens the layered volume as a whole disk and either partition by number,
+/// read-only, matching the single-device fixture.
+#[test]
+fn a_partitioned_lvm_disk_opens_whole_plain_partition_and_logical_volume() {
+    let path = common::partitioned_lvm_fixture();
+    let single = mount();
+    for (what, partition, label) in [
+        ("whole disk", None, "LVMPART"),
+        ("partition 1", Some(1), "PARTTEST"),
+        ("partition 2", Some(2), "LVMPART"),
+    ] {
+        let m = Mount::open(&path, partition).unwrap_or_else(|e| {
+            panic!(
+                "Mount::open on partitioned LVM {} ({what}): {e:#}",
+                path.display()
+            )
+        });
+        assert_eq!(m.label(), label, "partitioned LVM {what}");
+        assert!(!m.is_writable(), "partitioned LVM {what} is read-only by default");
+        assert_eq!(
+            names(&m, "/"),
+            names(&single, "/"),
+            "partitioned LVM {what} lists a different root"
+        );
+        for file in ["/small.txt", "/pattern.bin", "/dir/nested/deep/leaf.txt"] {
+            assert_eq!(
+                m.read_path(file).unwrap_or_else(|e| panic!("LVM {what} read {file}: {e}")),
+                single
+                    .read_path(file)
+                    .unwrap_or_else(|e| panic!("single read {file}: {e}")),
+                "partitioned LVM {what} read of {file} differs"
+            );
+        }
+    }
+    let rw = match Mount::open_rw(&path, Some(2)) {
+        Ok(_) => panic!("partitioned LVM must refuse --rw"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        rw.contains("LVM") || rw.contains("logical volume") || rw.contains(&format!("{}/", "btrfspartvg")),
+        "rw refusal must name the LVM layer: {rw}"
+    );
+    assert!(rw.contains("read-only"), "rw refusal must say read-only: {rw}");
+}
+
+/// A disk whose layer cannot be opened names the unsupported layer, both
+/// for the whole disk and for the partition selected with `--part`, rather
+/// than reporting a misleading Btrfs superblock error.
+#[test]
+fn a_partitioned_unsupported_layer_names_the_layer_for_whole_disk_and_partition() {
+    let path = common::unsupported_layer_fixture();
+    for (what, partition) in [("whole disk", None), ("partition 1", Some(1))] {
+        let err = Mount::open(&path, partition)
+            .err()
+            .unwrap_or_else(|| panic!("unsupported layer {what} unexpectedly opened"));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("unsupported or damaged disk layer"),
+            "{what} error must name an unsupported disk layer: {text}"
+        );
+        assert!(
+            text.contains("LVM2 physical volume"),
+            "{what} error must name the LVM physical volume layer: {text}"
+        );
+        assert!(
+            !text.contains("not a Btrfs volume"),
+            "{what} error must not be a misleading superblock error: {text}"
+        );
+    }
+}
+
 /// `btrfs info`, `ls` and `cat` open both the md RAID member and the
 /// LVM logical-volume disk image by their own path.
 #[test]

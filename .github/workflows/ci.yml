@@ -246,7 +246,8 @@ jobs:
       - name: every fixture test executed
         run: |
           set -euo pipefail
-          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 22
+          # mount_reads has 30 tests after the partitioned md/LVM coverage.
+          bash scripts/matrix-floor.sh tmp/logs/fixtures.log 30
           bash scripts/matrix-floor.sh tmp/logs/fixtures-write.log 22
 
       # The write tests above read back through the driver, so they prove

@@ -91,6 +91,48 @@ pub fn lvm_fixture() -> PathBuf {
     path
 }
 
+/// The GPT disk whose two partitions are the members of an md RAID1 array
+/// carrying Btrfs. Panics when it does not exist.
+pub fn partitioned_md_fixture() -> PathBuf {
+    let path = fixture_dir().join("btrfs-partitioned-md.img");
+    assert!(
+        path.exists(),
+        "no partitioned md RAID Btrfs fixture at {}. Build it on Linux with \
+         `sudo scripts/build-fixtures.sh` (needs sfdisk, mdadm, mkfs.btrfs and root), \
+         or set BTRFS_TEST_POOL_DIR.",
+        path.display()
+    );
+    path
+}
+
+/// The GPT disk whose first partition is plain Btrfs and whose second is an
+/// LVM PV/VG/LV holding Btrfs. Panics when it does not exist.
+pub fn partitioned_lvm_fixture() -> PathBuf {
+    let path = fixture_dir().join("btrfs-partitioned-lvm.img");
+    assert!(
+        path.exists(),
+        "no partitioned LVM Btrfs fixture at {}. Build it on Linux with \
+         `sudo scripts/build-fixtures.sh` (needs sfdisk, lvm2, mkfs.btrfs and root), \
+         or set BTRFS_TEST_POOL_DIR.",
+        path.display()
+    );
+    path
+}
+
+/// The GPT disk whose one partition is an LVM physical volume with no
+/// volume group. Panics when it does not exist.
+pub fn unsupported_layer_fixture() -> PathBuf {
+    let path = fixture_dir().join("btrfs-unsupported-layer.img");
+    assert!(
+        path.exists(),
+        "no unsupported-layer fixture at {}. Build it on Linux with \
+         `sudo scripts/build-fixtures.sh` (needs sfdisk, lvm2 and root), \
+         or set BTRFS_TEST_POOL_DIR.",
+        path.display()
+    );
+    path
+}
+
 /// The pool fixture, opened read-only through the driver's pool path.
 pub fn pool_mount() -> Mount {
     let (a, b) = pool_fixture();
