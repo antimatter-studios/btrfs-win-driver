@@ -149,6 +149,44 @@ impl BlockDevice for PartitionDevice {
     }
 }
 
+/// A read-only `BlockSource` slice of another source, used to hand one
+/// partition selected with `--part` to the skeleton's partition walk so an
+/// md or LVM layer inside that partition is resolved by itself.
+struct SliceSource {
+    src: Arc<dyn BlockSource>,
+    base: u64,
+    len: u64,
+}
+
+impl BlockSource for SliceSource {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        offset
+            .checked_add(buf.len() as u64)
+            .filter(|end| *end <= self.len)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "read of {} bytes at {offset} past partition end {}",
+                        buf.len(),
+                        self.len
+                    ),
+                )
+            })?;
+        let absolute = self.base.checked_add(offset).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("partition offset overflows u64: {} + {offset}", self.base),
+            )
+        })?;
+        self.src.read_at(absolute, buf)
+    }
+
+    fn size(&self) -> u64 {
+        self.len
+    }
+}
+
 /// One entry of a directory listing: its name as stored, the inode it
 /// resolves to (in whichever tree it lives), and whether reaching it
 /// crossed into another subvolume.
@@ -516,8 +554,8 @@ impl Mount {
                 info = Some(Self::pool_member_info(image, &sb)?);
             }
         }
-        if !probe_ok && (partition.is_none() || partition == Some(0)) {
-            if let Some((device, what, is_degraded)) = Self::open_layered(image, writable)? {
+        if !probe_ok {
+            if let Some((device, what, is_degraded)) = Self::open_layered(image, partition, writable)? {
                 let sb = read_sb(&device).map_err(|e| {
                     anyhow!("open Btrfs at {}{what}: {e}", image.display())
                 })?;
@@ -591,13 +629,39 @@ impl Mount {
 
     /// Find a Btrfs volume behind Linux md RAID or LVM2 metadata through the
     /// skeleton's partition walk. `None` when the walk finds no md/LVM volume,
-    /// so the caller keeps the direct open path and its diagnostics.
+    /// so the caller keeps the direct open path and its diagnostics. When
+    /// `partition` names one partition, the walk starts from that partition's
+    /// extent so an md array or LVM volume inside it is resolved the same way.
     fn open_layered(
         image: &Path,
+        partition: Option<usize>,
         writable: bool,
     ) -> Result<Option<(Arc<PartitionDevice>, String, bool)>> {
-        let device = partition::Device::open(image)
-            .with_context(|| format!("opening {}", image.display()))?;
+        let (device, at, part_what) = match partition {
+            None | Some(0) => {
+                let device = partition::Device::open(image)
+                    .with_context(|| format!("opening {}", image.display()))?;
+                (
+                    device,
+                    image.display().to_string(),
+                    String::new(),
+                )
+            }
+            Some(n) => {
+                let src: Arc<dyn BlockSource> = Arc::new(
+                    FileSource::open(image)
+                        .with_context(|| format!("opening {}", image.display()))?,
+                );
+                let (base, len, kind) = partition_extent(src.as_ref(), image, n)?;
+                let at = format!("{} partition {n} ({kind})", image.display());
+                let source = Arc::new(SliceSource { src, base, len });
+                (
+                    partition::Device::from_source(at.clone(), source),
+                    at,
+                    format!(" partition {n} ({kind})"),
+                )
+            }
+        };
         let walked = partition::walk(vec![device]);
         let display = image.display().to_string();
         let mut layered: Vec<_> = walked
@@ -614,10 +678,7 @@ impl Mount {
                     .map(|r| r.to_string())
                     .collect::<Vec<_>>()
                     .join("; ");
-                bail!(
-                    "open Btrfs at {}: unsupported or damaged disk layer: {reasons}",
-                    image.display()
-                );
+                bail!("open Btrfs at {at}: unsupported or damaged disk layer: {reasons}");
             }
             return Ok(None);
         }
@@ -638,28 +699,25 @@ impl Mount {
         }
         if found.is_empty() {
             bail!(
-                "open Btrfs at {}: no Btrfs volume found in {}",
-                image.display(),
+                "open Btrfs at {at}: no Btrfs volume found in {}",
                 names.join(", ")
             );
         }
         if found.len() > 1 {
             let names: Vec<&str> = found.iter().map(|(_, name, _)| name.as_str()).collect();
             bail!(
-                "open Btrfs at {}: several Btrfs volumes found ({}); name one explicitly",
-                image.display(),
+                "open Btrfs at {at}: several Btrfs volumes found ({}); name one explicitly",
                 names.join(", ")
             );
         }
         let (device, name, is_degraded) = found.pop().expect("one Btrfs volume");
         if writable {
             bail!(
-                "open Btrfs at {}: {name} is read-only; writing through an md array or LVM \
-                 logical volume is not supported",
-                image.display()
+                "open Btrfs at {at}: {name} is read-only; writing through an md array or LVM \
+                 logical volume is not supported"
             );
         }
-        Ok(Some((device, format!(" ({name})"), is_degraded)))
+        Ok(Some((device, format!("{part_what} ({name})"), is_degraded)))
     }
 
     /// Each given member of this volume, as its superblock records it.

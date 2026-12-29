@@ -25,7 +25,8 @@ and tested against real filesystems. Released as a pre-release: [v0.1.1](https:/
 - `btrfs info`, `ls` and `cat` read an image or device from the command line,
   on Windows, Linux or macOS. Linux md RAID arrays and LVM2 logical volumes
   are found through the skeleton's partition walk, read-only, including a
-  degraded md array that still has its data.
+  degraded md array that still has its data and a whole-disk image whose
+  md/LVM layer sits inside a partition selected with `--part N`.
 - `btrfs mount IMAGE --drive X:` mounts a volume read-only through WinFsp,
   with `--part N` for one partition of a whole-disk image.
 - **Subvolumes and snapshots** are crossed into, so they appear as the
@@ -176,13 +177,15 @@ Three layers, all in CI:
 | the read paths | `cargo test --features fixtures` | a Btrfs image `mkfs.btrfs` made and the Linux kernel populated |
 | the writes | `scripts/oracle-write.sh` | that image after the driver's writes: `btrfs check`, and the kernel reading the file back |
 | the pool reads and writes | `cargo test --features fixtures`, `scripts/oracle-pool.sh` | the two-device RAID1 pool fixture against the kernel mount and `btrfs check` on both members |
-| the mount | `test-matrix.json` through fs-windows-test-harness | that image and the pool, mounted through WinFsp on a Windows runner, read-only and with `--rw` |
+| the mount | `test-matrix.json` through fs-windows-test-harness | that image, the pool, the md RAID member and the LVM logical volume, mounted through WinFsp on a Windows runner, read-only and with `--rw` |
 
 The images are built by `scripts/build-fixtures.sh` (Linux, root, btrfs-progs):
-a single-device image and a two-device RAID1 pool, each with inline, empty,
-multi-extent, compressed and `nodatacow` files, a 200-entry directory,
-symlinks, a non-ASCII name, a `raw-names` directory holding a non-UTF-8
-name, a subvolume and a read-only snapshot. An image
+a single-device image, a two-device RAID1 pool, Linux md RAID and LVM2
+layered images, a GPT disk whose partitions hold an md array or an LVM
+logical volume, and a GPT disk whose partition holds an unsupported LVM
+layer, each with inline, empty, multi-extent, compressed and `nodatacow`
+files, a 200-entry directory, symlinks, a non-ASCII name, a `raw-names`
+directory holding a non-UTF-8 name, a subvolume and a read-only snapshot. An image
 this repository built itself would share the driver's reading of the format,
 so the oracle is the kernel's own writes. A fixture test with no image fails
 rather than skipping; both the fixture job and the matrix hold their runs to a
