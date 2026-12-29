@@ -23,7 +23,9 @@ Read-only by default, with in-place overwrites of `nodatacow` files on request,
 and tested against real filesystems. Released as a pre-release: [v0.1.1](https://github.com/antimatter-studios/btrfs-win-driver/releases/tag/v0.1.1).
 
 - `btrfs info`, `ls` and `cat` read an image or device from the command line,
-  on Windows, Linux or macOS.
+  on Windows, Linux or macOS. Linux md RAID arrays and LVM2 logical volumes
+  are found through the skeleton's partition walk, read-only, including a
+  degraded md array that still has its data.
 - `btrfs mount IMAGE --drive X:` mounts a volume read-only through WinFsp,
   with `--part N` for one partition of a whole-disk image.
 - **Subvolumes and snapshots** are crossed into, so they appear as the
@@ -101,7 +103,6 @@ Not yet:
   subvolume.** Writing an existing file in a writable non-default
   subvolume works, but other changes there are refused as read-only and
   an explicit timestamp update there is refused as unsupported.
-- **Synology and other md/LVM disks** need the md/LVM layer first.
 
 ## Usage
 
