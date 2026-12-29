@@ -335,10 +335,12 @@ populate "$LVM_MNT"
 umount "$LVM_MNT"
 rmdir "$LVM_MNT"
 LVM_MNT=""
+# Deactivate the volume and detach the loop, leaving the PV label, VG
+# metadata and logical volume on the disk image exactly as an attached
+# Linux disk has them. Removing the VG or PV here would wipe the very
+# metadata the fixture exists to exercise.
 lvchange -an "$LVM_VG/$LVM_LV"
 vgchange -an "$LVM_VG"
-vgremove -ff -y "$LVM_VG"
-pvremove -ff -y "$LVM_LOOP"
 losetup -d "$LVM_LOOP"
 LVM_LOOP=""
 trap - EXIT

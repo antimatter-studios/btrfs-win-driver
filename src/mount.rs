@@ -422,6 +422,10 @@ impl Mount {
             missing = ids;
         }
         let devices = if writable {
+            // The read-only probe sources hold shared OS locks; release them
+            // before opening the same members for writing, which needs an
+            // exclusive lock (winfsp-fs-skeleton 0.3.0).
+            drop(probe_devices);
             let mut devices = Vec::with_capacity(members.len());
             for (path, partition) in members {
                 let (device, _) = Self::open_device(path, *partition, true)
@@ -503,27 +507,29 @@ impl Mount {
         // refusal comes before a writable open even when the fixture is
         // read-only.
         let mut info = None;
+        let mut probe_ok = false;
+        let mut layered = None;
+        let mut degraded = false;
         if let Ok((probe, _)) = Self::open_device(image, partition, false) {
             if let Ok(sb) = read_sb(&probe) {
-                if sb.num_devices > 1 {
-                    let given: BTreeSet<u64> = [sb.dev_item.devid].into_iter().collect();
-                    let sbs = [(image.to_path_buf(), sb.clone())];
-                    let (_, ids) = missing_from_sbs(&sbs, sb.num_devices, &given);
-                    return Err(anyhow!(
-                        "open Btrfs at {}: {}",
-                        image.display(),
-                        missing_pool_error(sb.num_devices, &given, &ids)
-                    ));
-                }
-                info = Some(DeviceInfo {
-                    devid: sb.dev_item.devid,
-                    path: image.to_path_buf(),
-                    total_bytes: sb.dev_item.total_bytes,
-                    uuid: sb.dev_item.uuid,
-                });
+                probe_ok = true;
+                info = Some(Self::pool_member_info(image, &sb)?);
             }
         }
-        let (device, what) = Self::open_device(image, partition, writable)?;
+        if !probe_ok && (partition.is_none() || partition == Some(0)) {
+            if let Some((device, what, is_degraded)) = Self::open_layered(image, writable)? {
+                let sb = read_sb(&device).map_err(|e| {
+                    anyhow!("open Btrfs at {}{what}: {e}", image.display())
+                })?;
+                info = Some(Self::pool_member_info(image, &sb)?);
+                degraded = is_degraded;
+                layered = Some((device, what));
+            }
+        }
+        let (device, what) = match layered {
+            Some(found) => found,
+            None => Self::open_device(image, partition, writable)?,
+        };
         // rust-fs-btrfs 0.12.0 deprecates the read-only opener for one
         // release: `BtrfsVolume::open` validates through the same mount
         // but only lends it, while the write path here needs to own the
@@ -557,9 +563,103 @@ impl Mount {
             devices: vec![device],
             members: vec![info],
             missing: Vec::new(),
-            degraded: false,
+            degraded,
             image: image.to_path_buf(),
         })
+    }
+
+    /// Refuse a single image that belongs to a multi-device Btrfs pool,
+    /// naming the missing devices, and otherwise return its device info.
+    fn pool_member_info(image: &Path, sb: &Superblock) -> Result<DeviceInfo> {
+        if sb.num_devices > 1 {
+            let given: BTreeSet<u64> = [sb.dev_item.devid].into_iter().collect();
+            let sbs = [(image.to_path_buf(), sb.clone())];
+            let (_, ids) = missing_from_sbs(&sbs, sb.num_devices, &given);
+            return Err(anyhow!(
+                "open Btrfs at {}: {}",
+                image.display(),
+                missing_pool_error(sb.num_devices, &given, &ids)
+            ));
+        }
+        Ok(DeviceInfo {
+            devid: sb.dev_item.devid,
+            path: image.to_path_buf(),
+            total_bytes: sb.dev_item.total_bytes,
+            uuid: sb.dev_item.uuid,
+        })
+    }
+
+    /// Find a Btrfs volume behind Linux md RAID or LVM2 metadata through the
+    /// skeleton's partition walk. `None` when the walk finds no md/LVM volume,
+    /// so the caller keeps the direct open path and its diagnostics.
+    fn open_layered(
+        image: &Path,
+        writable: bool,
+    ) -> Result<Option<(Arc<PartitionDevice>, String, bool)>> {
+        let device = partition::Device::open(image)
+            .with_context(|| format!("opening {}", image.display()))?;
+        let walked = partition::walk(vec![device]);
+        let display = image.display().to_string();
+        let mut layered: Vec<_> = walked
+            .volumes
+            .into_iter()
+            .filter(|v| v.name().starts_with("md array ") || v.name() != display)
+            .filter(|v| !v.name().contains(" partition "))
+            .collect();
+        if layered.is_empty() {
+            if !walked.refused.is_empty() {
+                let reasons = walked
+                    .refused
+                    .iter()
+                    .map(|r| r.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                bail!(
+                    "open Btrfs at {}: unsupported or damaged disk layer: {reasons}",
+                    image.display()
+                );
+            }
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        let mut names = Vec::new();
+        for volume in layered.drain(..) {
+            let source = volume.source().clone();
+            let device = Arc::new(PartitionDevice {
+                len: source.size(),
+                src: source,
+                base: 0,
+                writable: false,
+            });
+            names.push(volume.name().to_string());
+            if read_sb(&device).is_ok() {
+                found.push((device, volume.name().to_string(), volume.is_degraded()));
+            }
+        }
+        if found.is_empty() {
+            bail!(
+                "open Btrfs at {}: no Btrfs volume found in {}",
+                image.display(),
+                names.join(", ")
+            );
+        }
+        if found.len() > 1 {
+            let names: Vec<&str> = found.iter().map(|(_, name, _)| name.as_str()).collect();
+            bail!(
+                "open Btrfs at {}: several Btrfs volumes found ({}); name one explicitly",
+                image.display(),
+                names.join(", ")
+            );
+        }
+        let (device, name, is_degraded) = found.pop().expect("one Btrfs volume");
+        if writable {
+            bail!(
+                "open Btrfs at {}: {name} is read-only; writing through an md array or LVM \
+                 logical volume is not supported",
+                image.display()
+            );
+        }
+        Ok(Some((device, format!(" ({name})"), is_degraded)))
     }
 
     /// Each given member of this volume, as its superblock records it.

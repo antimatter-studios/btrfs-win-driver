@@ -22,11 +22,11 @@ vars:
   FS_BTRFS_URL: https://github.com/antimatter-studios/rust-fs-btrfs.git
   FS_BTRFS_REF: v0.12.0
   SKELETON_URL: https://github.com/antimatter-studios/winfsp-fs-skeleton.git
-  # Pinned to a COMMIT, not a branch: v0.2.2 is the last tag, and the
-  # probe window a backend asks for (FsBackend::PROBE_BYTES, #11, so
-  # Btrfs's 64 KiB + 0x40 magic is reachable) is on main after it.
-  # scripts/check-skeleton-pin.sh refuses a commit that is not on main.
-  SKELETON_REF: ff9e2f76abb516f28afd947547a5caec60448bb9
+  # The v0.3.0 release: partition::walk/walk_path hands disks and
+  # partitions to rust-disk-partitions' md/LVM scan, so a driver gets
+  # md arrays and LVM logical volumes without scanning code of its own.
+  # scripts/check-skeleton-pin.sh accepts a released tag or a commit on main.
+  SKELETON_REF: v0.3.0
   # The matrix runs through it, in CI as on a developer's Windows VM.
   HARNESS_URL: https://github.com/antimatter-studios/fs-windows-test-harness.git
   HARNESS_REF: v4.3.1
