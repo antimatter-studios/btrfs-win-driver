@@ -77,7 +77,8 @@ mod imp {
     use windows::Win32::Security::{
         CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
         SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid, WinWorldSid,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid,
+        WinBuiltinUsersSid, WinWorldSid,
     };
     use windows::Win32::System::Ioctl::{
         DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -282,6 +283,21 @@ mod imp {
                 )
             }
             .context("building the Authenticated Users restricting SID")?;
+            // Standard-user access: system resources such as the WinFsp
+            // registry key and Program Files grant BUILTIN\Users, not
+            // Everyone. Without Users in the restricting list the second
+            // access check denies them and the parser cannot locate WinFsp.
+            let mut users = [0u8; SECURITY_MAX_SID_SIZE as usize];
+            let mut users_len = users.len() as u32;
+            unsafe {
+                CreateWellKnownSid(
+                    WinBuiltinUsersSid,
+                    None,
+                    Some(PSID(users.as_mut_ptr().cast())),
+                    &mut users_len,
+                )
+            }
+            .context("building the Builtin Users restricting SID")?;
             // A restricted token still needs the logon SID (the keep-alive
             // group beside Everyone) in its restricting list: without it the
             // loader's early DLL initialization exits with
@@ -338,6 +354,10 @@ mod imp {
                 },
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(auth.as_mut_ptr().cast()),
+                    Attributes: 0,
+                },
+                SID_AND_ATTRIBUTES {
+                    Sid: PSID(users.as_mut_ptr().cast()),
                     Attributes: 0,
                 },
                 SID_AND_ATTRIBUTES {
