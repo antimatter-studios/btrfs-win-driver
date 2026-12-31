@@ -76,7 +76,7 @@ mod imp {
     };
     use windows::Win32::Security::{
         CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
-        SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
+        SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSID, SECURITY_MAX_SID_SIZE,
         TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid,
         WinBuiltinUsersSid, WinWorldSid,
     };
@@ -368,7 +368,7 @@ mod imp {
             unsafe {
                 CreateRestrictedToken(
                     token,
-                    DISABLE_MAX_PRIVILEGE,
+                    DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
                     None,
                     None,
                     Some(&sids),
