@@ -240,7 +240,12 @@ mod imp {
         // The restricted parser mounts a directory, which needs only write
         // access to that directory rather than Administrator access to the
         // drive-letter namespace. The privileged helper owns the drive letter.
-        let mount_dir = std::env::temp_dir().join(format!(
+        // ProgramData is traversable by BUILTIN\Users, unlike the user's
+        // profile temp directory whose parent ACLs omit the parser's SIDs.
+        let mount_root = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let mount_dir = mount_root.join(format!(
             "btrfs-mount-{}-{}",
             std::process::id(),
             SystemTime::now()
