@@ -419,3 +419,87 @@ fn cli_write_bounds_stdin_reads() {
         "btrfs write did not refuse stdin over its bound before opening the image: {stderr}"
     );
 }
+
+/// The opt-in BtrfsWatcher stays a long-lived LocalSystem service (option 4
+/// baseline), so its privileged handle/launcher actions stay in that process.
+/// The untrusted Btrfs parser then runs in a separate lower-privilege process:
+/// the launcher-spawned helper opens the raw disk handle while privileged and
+/// delegates it to the restricted parser child (option 1, #68).
+#[test]
+fn the_launcher_mount_delegates_parsing_to_a_low_privilege_process() {
+    let product = read("installer/Product.wxs");
+    let command_line = product
+        .split_once("Name=\"CommandLine\"")
+        .expect("Product.wxs has a launcher CommandLine")
+        .1
+        .split_once("Value=\"")
+        .expect("the launcher CommandLine has a Value")
+        .1
+        .split_once('"')
+        .expect("the launcher CommandLine is quoted")
+        .0;
+    assert!(
+        command_line.contains("--delegate"),
+        "the WinFsp.Launcher mount command line does not delegate parsing to the low-privilege parser: {command_line}"
+    );
+
+    let source = read("src/lowpriv.rs");
+    for required in [
+        "CreateRestrictedToken",
+        "DISABLE_MAX_PRIVILEGE",
+        "CreateWellKnownSid",
+        "WinWorldSid",
+        "CreateProcessAsUserW",
+        "SetHandleInformation",
+        "HANDLE_FLAG_INHERIT",
+        "WaitForSingleObject",
+        "GetExitCodeProcess",
+    ] {
+        assert!(
+            source.contains(required),
+            "the low-privilege helper lacks {required}"
+        );
+    }
+    assert!(
+        !source.contains("Mount::open("),
+        "the privileged helper parses Btrfs in-process instead of delegating to the parser child"
+    );
+    let mount_source = read("src/mount.rs");
+    assert!(
+        mount_source.contains("pub fn open_source("),
+        "Mount has no source-based opener for the inherited raw-disk handle"
+    );
+    assert!(
+        mount_source.contains("struct HandleSource") || read("src/lowpriv.rs").contains("struct HandleSource"),
+        "the parser cannot read the inherited raw-disk handle"
+    );
+    let main = read("src/main.rs");
+    assert!(
+        main.contains("delegated_handle"),
+        "the CLI has no hidden inherited-handle parser mode"
+    );
+}
+
+#[test]
+fn the_watcher_baseline_residual_risk_is_documented() {
+    let readme = read("README.md");
+    assert!(
+        readme.contains("option 4") || readme.contains("Option 4"),
+        "README does not record option 4 as the watcher baseline"
+    );
+    assert!(
+        readme.to_lowercase().contains("residual risk"),
+        "README does not document the watcher LocalSystem residual risk"
+    );
+    assert!(
+        readme.contains("lower-privilege") || readme.contains("low-privilege"),
+        "README does not describe the low-privilege parser process"
+    );
+    let product = read("installer/Product.wxs");
+    let install = element(&product, "ServiceInstall");
+    assert_eq!(
+        attribute(install, "Account"),
+        Some("LocalSystem"),
+        "the watcher baseline must remain the opt-in LocalSystem service"
+    );
+}
