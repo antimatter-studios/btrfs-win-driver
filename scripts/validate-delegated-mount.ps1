@@ -211,10 +211,10 @@ function Invoke-DelegatedMount {
     }
 }
 
-# --- 1. A regular file whose directory only Administrators/SYSTEM may read.
-# The restricted child has restricting SIDs Everyone + Authenticated Users,
-# so it cannot reopen this path: only the inherited handle can serve it.
-$adminOnly = Join-Path $WorkDir 'admin-only'
+# --- 1. A regular file whose directory only the current user may read. The
+# restricted child's restricting SIDs do not include the user SID, so it
+# cannot reopen this path: only the inherited handle can serve it.
+$adminOnly = Join-Path $WorkDir 'user-only'
 New-Item -ItemType Directory -Path $adminOnly -Force | Out-Null
 $acl = Get-Acl -LiteralPath $adminOnly
 $acl.SetAccessRuleProtection($true, $false)
@@ -224,16 +224,14 @@ foreach ($rule in @($acl.Access)) {
 $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
 $propagate = [System.Security.AccessControl.PropagationFlags]::None
 $allow = [System.Security.AccessControl.AccessControlType]::Allow
-foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) {
-    $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $identity, 'FullControl', $inherit, $propagate, $allow)
-    $acl.AddAccessRule($rule)
-}
+$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$ownerRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $owner, 'FullControl', $inherit, $propagate, $allow)
+$acl.AddAccessRule($ownerRule)
 Set-Acl -LiteralPath $adminOnly -AclObject $acl
 $restrictedImage = Join-Path $adminOnly 'btrfs-content.img'
 Copy-Item -LiteralPath $Image -Destination $restrictedImage
-Write-Host "file scenario: $restrictedImage is Administrators/SYSTEM only"
+Write-Host "file scenario: $restrictedImage is readable only by $owner"
 Invoke-DelegatedMount -ImagePath $restrictedImage -Label 'file-admin-only'
 Write-Host "PASS: file image delegated mount (inherited handle, restricted parser, WinFsp)"
 

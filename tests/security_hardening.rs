@@ -447,10 +447,10 @@ fn the_launcher_mount_delegates_parsing_to_a_low_privilege_process() {
     for required in [
         "CreateRestrictedToken",
         "DISABLE_MAX_PRIVILEGE",
-        "LUA_TOKEN",
         "CreateWellKnownSid",
         "WinWorldSid",
         "WinBuiltinUsersSid",
+        "WinBuiltinAdministratorsSid",
         "TokenGroups",
         "CopySid",
         "CreateProcessAsUserW",
