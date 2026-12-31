@@ -245,7 +245,7 @@ mod imp {
         let mount_root = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let mount_dir = mount_root.join(format!(
+        let mount_parent = mount_root.join(format!(
             "btrfs-mount-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -253,19 +253,24 @@ mod imp {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir(&mount_dir)
-            .with_context(|| format!("creating the mount directory {}", mount_dir.display()))?;
-        if let Err(e) = set_mount_directory_acl(&mount_dir) {
-            let _ = std::fs::remove_dir_all(&mount_dir);
+        std::fs::create_dir(&mount_parent)
+            .with_context(|| format!("creating the mount directory {}", mount_parent.display()))?;
+        if let Err(e) = set_mount_directory_acl(&mount_parent) {
+            let _ = std::fs::remove_dir_all(&mount_parent);
             return Err(e);
         }
+        // WinFsp's directory mount creates the mount-point directory and its
+        // junction itself; passing an existing directory fails with
+        // STATUS_OBJECT_NAME_COLLISION. The helper grants access to the
+        // parent and owns the mapping to the child WinFsp creates.
+        let mount_dir = mount_parent.join("mnt");
         if let Err(e) = map_drive_to_directory(drive, &mount_dir) {
-            let _ = std::fs::remove_dir_all(&mount_dir);
+            let _ = std::fs::remove_dir_all(&mount_parent);
             return Err(e);
         }
         let mapping = DriveMapping {
             drive: drive.to_string(),
-            path: mount_dir.clone(),
+            path: mount_parent.clone(),
         };
 
         let exe = std::env::current_exe().context("resolving current executable")?;
