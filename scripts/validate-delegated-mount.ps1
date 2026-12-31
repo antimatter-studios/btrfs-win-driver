@@ -68,7 +68,7 @@ public static class TokenProbe {
                 int returned;
                 IntPtr isRestricted = Marshal.AllocHGlobal(4);
                 try {
-                    if (!GetTokenInformation(token, 37, isRestricted, 4, out returned)) {
+                    if (!GetTokenInformation(token, 40, isRestricted, 4, out returned)) {
                         throw new Exception("TokenIsRestricted failed: " + Marshal.GetLastWin32Error());
                     }
                     restricted = Marshal.ReadInt32(isRestricted);
@@ -77,14 +77,14 @@ public static class TokenProbe {
                 }
 
                 int length = 0;
-                GetTokenInformation(token, 9, IntPtr.Zero, 0, out length);
+                GetTokenInformation(token, 11, IntPtr.Zero, 0, out length);
                 int sizeError = Marshal.GetLastWin32Error();
                 if (length == 0) {
                     throw new Exception("TokenRestrictedSids sizing failed: " + sizeError);
                 }
                 IntPtr groups = Marshal.AllocHGlobal(length);
                 try {
-                    if (!GetTokenInformation(token, 9, groups, length, out returned)) {
+                    if (!GetTokenInformation(token, 11, groups, length, out returned)) {
                         throw new Exception("TokenRestrictedSids failed: " + Marshal.GetLastWin32Error());
                     }
                     int count = Marshal.ReadInt32(groups);
