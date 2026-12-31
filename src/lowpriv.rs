@@ -76,7 +76,8 @@ mod imp {
     };
     use windows::Win32::Security::{
         CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
-        SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSID, SECURITY_MAX_SID_SIZE,
+        SID_AND_ATTRIBUTES, TokenGroups, TokenUser, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSID,
+        SECURITY_MAX_SID_SIZE,
         TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid,
         WinBuiltinUsersSid, WinWorldSid,
     };
@@ -347,6 +348,39 @@ mod imp {
             if logon_sid.is_empty() {
                 return Err(anyhow!("the helper token has no logon SID"));
             }
+            // The token's own user SID is part of a well-formed restricted
+            // token: objects created by the child (and the per-logon DOS
+            // device namespace WinFsp mounts into) grant that SID, and the
+            // second access check denies it without this entry.
+            let mut user_len = 0u32;
+            let _ = unsafe {
+                GetTokenInformation(token, TokenUser, None, 0, &mut user_len)
+            };
+            if user_len == 0 {
+                return Err(anyhow!("sizing the helper token user failed"));
+            }
+            let mut user_buf = vec![0u8; user_len as usize];
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(user_buf.as_mut_ptr() as _),
+                    user_len,
+                    &mut user_len,
+                )
+            }
+            .context("reading the helper token user")?;
+            let user_entry = unsafe { &*(user_buf.as_ptr() as *const SID_AND_ATTRIBUTES) };
+            let user_sid_len = unsafe { GetLengthSid(user_entry.Sid) } as usize;
+            let mut user_sid = vec![0u8; user_sid_len];
+            unsafe {
+                CopySid(
+                    user_sid_len as u32,
+                    PSID(user_sid.as_mut_ptr().cast()),
+                    user_entry.Sid,
+                )
+            }
+            .context("copying the helper user SID")?;
             let sids = [
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(world.as_mut_ptr().cast()),
@@ -362,6 +396,10 @@ mod imp {
                 },
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(logon_sid.as_mut_ptr().cast()),
+                    Attributes: 0,
+                },
+                SID_AND_ATTRIBUTES {
+                    Sid: PSID(user_sid.as_mut_ptr().cast()),
                     Attributes: 0,
                 },
             ];
