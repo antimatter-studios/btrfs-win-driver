@@ -142,6 +142,19 @@ enum Cmd {
         /// still refused as read-only.
         #[arg(long)]
         rw: bool,
+        /// Open the raw disk while privileged and parse it in a separate
+        /// restricted child process (internal, used by the launcher class).
+        #[arg(long, hide = true)]
+        delegate: bool,
+        /// Inherited raw-disk handle from the privileged helper (internal).
+        #[arg(long, hide = true)]
+        delegated_handle: Option<u64>,
+        /// Byte length of the inherited raw-disk handle (internal).
+        #[arg(long, hide = true)]
+        delegated_size: Option<u64>,
+        /// Sector alignment of the inherited raw-disk handle (internal).
+        #[arg(long, hide = true)]
+        delegated_sector: Option<u64>,
     },
 }
 
@@ -333,7 +346,37 @@ fn main() -> Result<()> {
         Cmd::Watch => winfsp_fs_skeleton::watch::run::<BtrfsBackend>(),
         #[cfg(windows)]
         Cmd::Service => winfsp_fs_skeleton::service::run::<BtrfsBackend>(),
-        Cmd::Mount { img, drive, rw } => {
+        Cmd::Mount {
+            img,
+            drive,
+            rw,
+            delegate,
+            delegated_handle,
+            delegated_size,
+            delegated_sector,
+        } => {
+            if let Some(handle) = delegated_handle {
+                let size = delegated_size.ok_or_else(|| {
+                    anyhow!("--delegated-handle requires --delegated-size")
+                })?;
+                let sector = delegated_sector.unwrap_or(1);
+                return btrfs_win_driver::lowpriv::run_parser(
+                    handle,
+                    size,
+                    sector,
+                    &img.image,
+                    img.part,
+                    &drive,
+                );
+            }
+            if delegate {
+                if img.is_pool() {
+                    anyhow::bail!("btrfs mount --delegate supports one member; use the manual mount path for pools");
+                }
+                return btrfs_win_driver::lowpriv::run_delegated_mount(
+                    &img.image, &drive, img.part,
+                );
+            }
             let m = if rw { open_rw(&img) } else { open(&img) }
                 .with_context(|| format!("opening Btrfs on {}", img.image.display()))?;
             m.run(&drive)
