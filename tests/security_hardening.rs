@@ -450,7 +450,6 @@ fn the_launcher_mount_delegates_parsing_to_a_low_privilege_process() {
         "CreateWellKnownSid",
         "WinWorldSid",
         "WinBuiltinUsersSid",
-        "WinBuiltinAdministratorsSid",
         "TokenGroups",
         "CopySid",
         "CreateProcessAsUserW",
@@ -459,12 +458,25 @@ fn the_launcher_mount_delegates_parsing_to_a_low_privilege_process() {
         "HANDLE_FLAG_INHERIT",
         "WaitForSingleObject",
         "GetExitCodeProcess",
+        "DefineDosDeviceW",
+        "SetNamedSecurityInfoW",
     ] {
         assert!(
             source.contains(required),
             "the low-privilege helper lacks {required}"
         );
     }
+    assert!(
+        !source.contains("WinBuiltinAdministratorsSid"),
+        "the restricted parser's second access check still includes BUILTIN\\Administrators (#74)"
+    );
+    let validation = read("scripts/validate-delegated-mount.ps1");
+    assert!(
+        validation.contains("S-1-5-32-544")
+            && validation.contains("S-1-5-18")
+            && validation.contains("parser child restricting SIDs still include"),
+        "the Windows runtime validation does not deny the parser Administrators-only access or assert its restricting SIDs exclude S-1-5-32-544"
+    );
     assert!(
         !source.contains("Mount::open("),
         "the privileged helper parses Btrfs in-process instead of delegating to the parser child"
