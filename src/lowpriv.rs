@@ -5,12 +5,15 @@
 //! opens the raw disk. This module splits that work in two (option 1):
 //!
 //! - [`run_delegated_mount`] is the helper: it opens the raw disk/image
-//!   handle read-only while privileged and creates a separate parser child
-//!   with a restricted token, inheriting only that handle and the standard
+//!   handle read-only while privileged, creates an empty mount directory
+//!   whose DACL lets the restricted parser create the WinFsp mount point,
+//!   maps the requested drive letter to that directory with
+//!   `DefineDosDeviceW`, and creates a separate parser child with a
+//!   restricted token, inheriting only that handle and the standard
 //!   streams. The helper itself does not parse any filesystem metadata.
 //! - [`run_parser`] is the lower-privilege child: it wraps the inherited
-//!   raw-disk handle as a [`BlockSource`] and parses partitions and Btrfs
-//!   metadata there, then serves the WinFsp mount.
+//!   raw-disk handle as a [`BlockSource`], parses partitions and Btrfs
+//!   metadata there, then mounts WinFsp on the helper's directory.
 //!
 //! Non-Windows builds, and builds without the `mount` feature, keep the
 //! same public surface and fail with an explanation if delegation is
@@ -67,18 +70,27 @@ mod imp {
     use std::mem::size_of;
     use std::os::windows::fs::{FileExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS,
-        HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+        CloseHandle, DuplicateHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_SUCCESS,
+        HLOCAL, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
-        SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid,
-        WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinWorldSid,
+        CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid,
+        GetSecurityDescriptorDacl, GetTokenInformation, ACL, DACL_SECURITY_INFORMATION, PSID,
+        PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY, TokenGroups, DISABLE_MAX_PRIVILEGE, WinAuthenticatedUserSid,
+        WinBuiltinUsersSid, WinWorldSid,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        DefineDosDeviceW, DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION,
     };
     use windows::Win32::System::Ioctl::{
         DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -225,12 +237,48 @@ mod imp {
             .context("marking the raw-disk handle inheritable")?;
         let (size, sector) = query_geometry(&file)?;
 
+        // The restricted parser mounts a directory, which needs only write
+        // access to that directory rather than Administrator access to the
+        // drive-letter namespace. The privileged helper owns the drive letter.
+        // ProgramData is traversable by BUILTIN\Users, unlike the user's
+        // profile temp directory whose parent ACLs omit the parser's SIDs.
+        let mount_root = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let mount_parent = mount_root.join(format!(
+            "btrfs-mount-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&mount_parent)
+            .with_context(|| format!("creating the mount directory {}", mount_parent.display()))?;
+        if let Err(e) = set_mount_directory_acl(&mount_parent) {
+            let _ = std::fs::remove_dir_all(&mount_parent);
+            return Err(e);
+        }
+        // WinFsp's directory mount creates the mount-point directory and its
+        // junction itself; passing an existing directory fails with
+        // STATUS_OBJECT_NAME_COLLISION. The helper grants access to the
+        // parent and owns the mapping to the child WinFsp creates.
+        let mount_dir = mount_parent.join("mnt");
+        if let Err(e) = map_drive_to_directory(drive, &mount_dir) {
+            let _ = std::fs::remove_dir_all(&mount_parent);
+            return Err(e);
+        }
+        let mapping = DriveMapping {
+            drive: drive.to_string(),
+            path: mount_parent.clone(),
+        };
+
         let exe = std::env::current_exe().context("resolving current executable")?;
         let mut args: Vec<String> = vec![
             "mount".to_string(),
             image.display().to_string(),
             "--drive".to_string(),
-            drive.to_string(),
+            mount_dir.display().to_string(),
             "--delegated-handle".to_string(),
             format!("{}", raw.0 as usize),
             "--delegated-size".to_string(),
@@ -298,21 +346,9 @@ mod imp {
                 )
             }
             .context("building the Builtin Users restricting SID")?;
-            // WinFsp mounts drive letters through the Windows Mount Manager,
-            // whose DACL requires Administrator access; without the
-            // Administrators SID in the restricting list
-            // FspFileSystemSetMountPoint fails STATUS_ACCESS_DENIED.
-            let mut admins = [0u8; SECURITY_MAX_SID_SIZE as usize];
-            let mut admins_len = admins.len() as u32;
-            unsafe {
-                CreateWellKnownSid(
-                    WinBuiltinAdministratorsSid,
-                    None,
-                    Some(PSID(admins.as_mut_ptr().cast())),
-                    &mut admins_len,
-                )
-            }
-            .context("building the Builtin Administrators restricting SID")?;
+            // The helper owns the drive-letter mapping and directory mount,
+            // so BUILTIN\Administrators stays out of the parser's second
+            // access check (#74).
             // A restricted token still needs the logon SID (the keep-alive
             // group beside Everyone) in its restricting list: without it the
             // loader's early DLL initialization exits with
@@ -373,10 +409,6 @@ mod imp {
                 },
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(users.as_mut_ptr().cast()),
-                    Attributes: 0,
-                },
-                SID_AND_ATTRIBUTES {
-                    Sid: PSID(admins.as_mut_ptr().cast()),
                     Attributes: 0,
                 },
                 SID_AND_ATTRIBUTES {
@@ -485,9 +517,98 @@ mod imp {
             let _ = unsafe { CloseHandle(restricted) };
         }
         std_handles.close();
+        drop(mapping);
         let code = result?;
         if code != 0 {
             anyhow::bail!("restricted parser exited with code {code}");
+        }
+        Ok(())
+    }
+
+    /// A helper-created mount directory and the drive letter mapped to it.
+    /// Removing the mapping and directory on drop cleans up both the normal
+    /// parser exit and an error before the child starts.
+    struct DriveMapping {
+        drive: String,
+        path: PathBuf,
+    }
+
+    impl Drop for DriveMapping {
+        fn drop(&mut self) {
+            let name = wide(OsStr::new(&self.drive));
+            let _ = unsafe {
+                DefineDosDeviceW(DDD_REMOVE_DEFINITION, PCWSTR(name.as_ptr()), PCWSTR::null())
+            };
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn map_drive_to_directory(drive: &str, dir: &Path) -> Result<()> {
+        let name = wide(OsStr::new(drive));
+        let mut target = std::ffi::OsString::from("\\??\\");
+        target.push(dir.as_os_str());
+        let target = wide(&target);
+        unsafe {
+            DefineDosDeviceW(
+                DDD_RAW_TARGET_PATH,
+                PCWSTR(name.as_ptr()),
+                PCWSTR(target.as_ptr()),
+            )
+        }
+        .with_context(|| format!("mapping {drive} to {}", dir.display()))
+    }
+
+    /// Give the mount directory a protected DACL that lets the restricted
+    /// parser (Everyone, no Administrators SID in its restricting list)
+    /// create the WinFsp reparse point while keeping the directory otherwise
+    /// empty and short-lived.
+    fn set_mount_directory_acl(dir: &Path) -> Result<()> {
+        let sddl = wide(OsStr::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)"));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                1,
+                &mut sd,
+                None,
+            )
+        }
+        .context("building the mount directory security descriptor")?;
+        let mut present = BOOL::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = BOOL::default();
+        let dacl_result = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+        };
+        if let Err(e) = dacl_result {
+            unsafe {
+                LocalFree(Some(HLOCAL(sd.0)));
+            }
+            return Err(e).context("reading the mount directory DACL");
+        }
+        if !present.as_bool() || dacl.is_null() {
+            unsafe {
+                LocalFree(Some(HLOCAL(sd.0)));
+            }
+            return Err(anyhow!("the mount directory security descriptor has no DACL"));
+        }
+        let path = wide(dir.as_os_str());
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl as *const ACL),
+                None,
+            )
+        };
+        unsafe {
+            LocalFree(Some(HLOCAL(sd.0)));
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("setting the mount directory DACL failed: {status:?}"));
         }
         Ok(())
     }

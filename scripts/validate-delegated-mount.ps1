@@ -9,12 +9,14 @@
   on an attached VHD opened as `\\.\PhysicalDriveN`. For each mount it proves:
 
     - the privileged helper starts a separate parser child carrying
-      `--delegated-handle`;
-    - the child's token is a restricted token (Everyone + Authenticated Users
-      restricting SIDs);
+      `--delegated-handle` and owns the drive-letter mapping with
+      DefineDosDeviceW while the parser mounts the helper's directory;
+    - the child's token is a restricted token whose restricting SIDs are
+      Everyone, Authenticated Users and BUILTIN\Users, with no
+      `S-1-5-32-544` (BUILTIN\Administrators);
     - WinFsp serves the mounted volume through the inherited handle, reading
       `small.txt` through the drive letter even though the restricted child
-      cannot open the image path itself.
+      cannot open the Administrators-only image path itself.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$BtrfsExe,
@@ -205,16 +207,23 @@ function Invoke-DelegatedMount {
         if ($childToken -notmatch 'S-1-1-0' -or $childToken -notmatch 'S-1-5-11') {
             throw "${Label}: parser child restricting SIDs lack Everyone/Authenticated Users: $childToken"
         }
+        if ($childToken -match 'S-1-5-32-544') {
+            throw "${Label}: parser child restricting SIDs still include BUILTIN\Administrators: $childToken"
+        }
+        if ($child.CommandLine -match "--drive\s+`"?${drive}:") {
+            throw "${Label}: parser child mounts the drive letter itself instead of the helper directory: $($child.CommandLine)"
+        }
         Write-Host "${Label}: WinFsp mounted through the inherited handle and read small.txt as 'hello btrfs'"
     } finally {
         Stop-Mount -Helper $helper -Child $child -Drive $drive -Label $Label
     }
 }
 
-# --- 1. A regular file whose directory only the current user may read. The
-# restricted child's restricting SIDs do not include the user SID, so it
-# cannot reopen this path: only the inherited handle can serve it.
-$adminOnly = Join-Path $WorkDir 'user-only'
+# --- 1. A regular file in an Administrators/SYSTEM-only directory. The
+# restricted child's restricting SIDs do not include BUILTIN\Administrators
+# or the user SID, so it cannot reopen this path: only the inherited handle
+# can serve it, while the privileged helper opens it as Administrator.
+$adminOnly = Join-Path $WorkDir 'administrators-only'
 New-Item -ItemType Directory -Path $adminOnly -Force | Out-Null
 $acl = Get-Acl -LiteralPath $adminOnly
 $acl.SetAccessRuleProtection($true, $false)
@@ -224,14 +233,20 @@ foreach ($rule in @($acl.Access)) {
 $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
 $propagate = [System.Security.AccessControl.PropagationFlags]::None
 $allow = [System.Security.AccessControl.AccessControlType]::Allow
-$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$ownerRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-    $owner, 'FullControl', $inherit, $propagate, $allow)
-$acl.AddAccessRule($ownerRule)
+$adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+$systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+$adminRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $adminSid, 'FullControl', $inherit, $propagate, $allow)
+$systemRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $systemSid, 'FullControl', $inherit, $propagate, $allow)
+$acl.AddAccessRule($adminRule)
+$acl.AddAccessRule($systemRule)
+$acl.SetOwner($adminSid)
 Set-Acl -LiteralPath $adminOnly -AclObject $acl
 $restrictedImage = Join-Path $adminOnly 'btrfs-content.img'
 Copy-Item -LiteralPath $Image -Destination $restrictedImage
-Write-Host "file scenario: $restrictedImage is readable only by $owner"
+Set-Acl -LiteralPath $restrictedImage -AclObject $acl
+Write-Host "file scenario: $restrictedImage is readable only by BUILTIN\Administrators and SYSTEM"
 Invoke-DelegatedMount -ImagePath $restrictedImage -Label 'file-admin-only'
 Write-Host "PASS: file image delegated mount (inherited handle, restricted parser, WinFsp)"
 
