@@ -509,16 +509,12 @@ impl Mount {
         })
     }
 
-    fn open_device(
+    fn device_from_source(
+        src: Arc<dyn BlockSource>,
         image: &Path,
         partition: Option<usize>,
         writable: bool,
     ) -> Result<(Arc<PartitionDevice>, String)> {
-        let src: Arc<dyn BlockSource> = Arc::new(if writable {
-            FileSource::open_rw(image)?
-        } else {
-            FileSource::open(image)?
-        });
         let (base, len, what) = match partition {
             None | Some(0) => (0, src.size(), String::new()),
             Some(n) => {
@@ -535,6 +531,19 @@ impl Mount {
             }),
             what,
         ))
+    }
+
+    fn open_device(
+        image: &Path,
+        partition: Option<usize>,
+        writable: bool,
+    ) -> Result<(Arc<PartitionDevice>, String)> {
+        let src: Arc<dyn BlockSource> = Arc::new(if writable {
+            FileSource::open_rw(image)?
+        } else {
+            FileSource::open(image)?
+        });
+        Self::device_from_source(src, image, partition, writable)
     }
 
     fn open_with(image: &Path, partition: Option<usize>, writable: bool) -> Result<Self> {
@@ -579,6 +588,63 @@ impl Mount {
         } else {
             Filesystem::mount(device.clone() as Arc<dyn BlockRead>)
         };
+        let fs = mounted.map_err(|e| {
+            let hint = if partition.is_none() {
+                partition_hint(image)
+            } else {
+                String::new()
+            };
+            anyhow!("open Btrfs at {}{what}: {e}{hint}", image.display())
+        })?;
+        let info = info.unwrap_or_else(|| {
+            let sb = fs.superblock();
+            DeviceInfo {
+                devid: sb.dev_item.devid,
+                path: image.to_path_buf(),
+                total_bytes: sb.dev_item.total_bytes,
+                uuid: sb.dev_item.uuid,
+            }
+        });
+        Ok(Self {
+            fs,
+            devices: vec![device],
+            members: vec![info],
+            missing: Vec::new(),
+            degraded,
+            image: image.to_path_buf(),
+        })
+    }
+
+    /// Open a read-only Btrfs volume over an already-open block source,
+    /// such as a raw-disk handle inherited from the privileged watcher
+    /// helper (#68). `image` is used only for diagnostics and partition
+    /// hint text; no filesystem bytes are read from it.
+    pub fn open_source(
+        src: Arc<dyn BlockSource>,
+        image: &Path,
+        partition: Option<usize>,
+    ) -> Result<Self> {
+        let (probe, what) = Self::device_from_source(src.clone(), image, partition, false)?;
+        let mut info = None;
+        let mut layered = None;
+        let mut degraded = false;
+        if let Ok(sb) = read_sb(&probe) {
+            info = Some(Self::pool_member_info(image, &sb)?);
+        } else if let Some((device, what, is_degraded)) =
+            Self::open_layered_source(src, image, partition, false)?
+        {
+            let sb = read_sb(&device)
+                .map_err(|e| anyhow!("open Btrfs at {}{what}: {e}", image.display()))?;
+            info = Some(Self::pool_member_info(image, &sb)?);
+            degraded = is_degraded;
+            layered = Some((device, what));
+        }
+        let (device, what) = match layered {
+            Some(found) => found,
+            None => (probe, what),
+        };
+        #[allow(deprecated)]
+        let mounted = Filesystem::mount(device.clone() as Arc<dyn BlockRead>);
         let fs = mounted.map_err(|e| {
             let hint = if partition.is_none() {
                 partition_hint(image)
@@ -662,6 +728,42 @@ impl Mount {
                 )
             }
         };
+        Self::walk_layered(device, image, at, part_what, writable)
+    }
+
+    fn open_layered_source(
+        src: Arc<dyn BlockSource>,
+        image: &Path,
+        partition: Option<usize>,
+        writable: bool,
+    ) -> Result<Option<(Arc<PartitionDevice>, String, bool)>> {
+        let (device, at, part_what) = match partition {
+            None | Some(0) => {
+                let at = image.display().to_string();
+                let device = partition::Device::from_source(at.clone(), src);
+                (device, at, String::new())
+            }
+            Some(n) => {
+                let (base, len, kind) = partition_extent(src.as_ref(), image, n)?;
+                let at = format!("{} partition {n} ({kind})", image.display());
+                let source = Arc::new(SliceSource { src, base, len });
+                (
+                    partition::Device::from_source(at.clone(), source),
+                    at,
+                    format!(" partition {n} ({kind})"),
+                )
+            }
+        };
+        Self::walk_layered(device, image, at, part_what, writable)
+    }
+
+    fn walk_layered(
+        device: partition::Device,
+        image: &Path,
+        at: String,
+        part_what: String,
+        writable: bool,
+    ) -> Result<Option<(Arc<PartitionDevice>, String, bool)>> {
         let walked = partition::walk(vec![device]);
         let display = image.display().to_string();
         let mut layered: Vec<_> = walked

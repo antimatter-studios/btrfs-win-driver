@@ -77,7 +77,13 @@
           start the service, so a freshly installed or rebooted machine
           parses no inserted disk as SYSTEM until the user starts the watcher
           locally (`sc start BtrfsWatcher` or the `btrfs watch` shortcut).
-          `btrfs mount` remains the on-demand manual path. <ServiceControl>
+          `btrfs mount` remains the on-demand manual path.
+
+          Option 4 baseline (#68): the watcher keeps its opt-in LocalSystem
+          lifetime because it must stay privileged for later disk arrivals
+          and launchctl calls; the residual risk of that LocalSystem service
+          lifetime is documented in README.md. Untrusted Btrfs parsing is
+          delegated to a separate lower-privilege parser child. <ServiceControl>
           guarantees stop+remove on uninstall and major-upgrade.
 
           WiX 7 note: <ServiceInstall> + <ServiceControl> are direct
@@ -147,6 +153,9 @@
            %1 -> drive letter argument
            %2 -> disk device path argument (e.g. \\?\STORAGE#Disk#...)
            %3 -> 1-indexed partition number, or "0" for whole-disk
+         `--delegate` makes this privileged helper open the raw disk handle
+         read-only and hand it to a separate restricted-token parser child;
+         the helper does not parse untrusted Btrfs metadata itself (#68).
          JobControl=1 -> kill the helper if launcher dies.
          Credentials=0 -> no per-call auth handshake (FS doesn't need creds).
          Security DACL D:P(A;;RPWPLC;;;SY)(A;;RPWPLC;;;BA) -> only SYSTEM
@@ -184,7 +193,7 @@
           <RegistryValue
               Type="string"
               Name="CommandLine"
-              Value="mount %2 --drive %1 --part %3" />
+              Value="mount %2 --drive %1 --part %3 --delegate" />
           <RegistryValue
               Type="string"
               Name="WorkDirectory"

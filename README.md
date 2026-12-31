@@ -96,7 +96,15 @@ and tested against real filesystems. Released as a pre-release: [v0.1.1](https:/
   `sc start BtrfsWatcher`): the watcher and `btrfs watch` declare a probe
   window reaching the 64 KiB + 0x40 magic, so a plugged-in Btrfs disk
   mounts on a free drive letter (read-only by default) and releases it when
-  removed.
+  removed. The watcher keeps the **Option 4** baseline: its lifetime stays
+  an opt-in **LocalSystem** service, because it must remain privileged for
+  later disk arrivals and its launcher calls; the **residual risk** of
+  that LocalSystem service lifetime is accepted and documented here. On the
+  launcher auto-mount path, the untrusted Btrfs parsing runs in a separate
+  **lower-privilege** parser process: a privileged helper opens the raw
+  disk handle read-only and delegates it to a restricted-token child,
+  which reads through the inherited handle and mounts the volume. The
+  privileged process does not parse filesystem metadata.
 
 Not yet:
 
@@ -151,7 +159,10 @@ The installer chains WinFsp if it is missing, puts `btrfs.exe` and
 class can be started, stopped or queried only by SYSTEM and Administrators.
 The `BtrfsWatcher` auto-mount service is installed demand-start and is not
 started by the installer or at boot; start it locally when you want
-auto-mount.
+auto-mount. It keeps the Option 4 LocalSystem baseline (residual risk
+accepted for the opt-in service lifetime), while its launcher mount path
+forwards the raw-disk handle to a separate lower-privilege parser process
+for parsing.
 
 ## Build
 
