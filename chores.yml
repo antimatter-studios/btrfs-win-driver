@@ -22,11 +22,11 @@ vars:
   FS_BTRFS_URL: https://github.com/antimatter-studios/rust-fs-btrfs.git
   FS_BTRFS_REF: v0.12.0
   SKELETON_URL: https://github.com/antimatter-studios/winfsp-fs-skeleton.git
-  # The v0.3.0 release: partition::walk/walk_path hands disks and
-  # partitions to rust-disk-partitions' md/LVM scan, so a driver gets
-  # md arrays and LVM logical volumes without scanning code of its own.
+  # The v0.3.1 release: a patch on v0.3.0 with no public API change,
+  # fixing the watcher and service compile for 32-bit Windows while
+  # keeping the md/LVM partition walk and installer from v0.3.0.
   # scripts/check-skeleton-pin.sh accepts a released tag or a commit on main.
-  SKELETON_REF: v0.3.0
+  SKELETON_REF: v0.3.1
   # The matrix runs through it, in CI as on a developer's Windows VM.
   HARNESS_URL: https://github.com/antimatter-studios/fs-windows-test-harness.git
   HARNESS_REF: v4.3.1
