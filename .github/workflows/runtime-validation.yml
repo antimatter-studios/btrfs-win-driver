@@ -1,0 +1,133 @@
+# Runtime validation of the option 1 low-privilege parser delegation (#68).
+#
+# It builds the mount driver and runs scripts/validate-delegated-mount.ps1 on
+# a real Windows runner: a file image in an Administrators/SYSTEM-only
+# directory and an attached VHD opened as \\.\PhysicalDriveN, both through
+# `btrfs mount --delegate`. Each mount proves the restricted parser child and
+# WinFsp serving the volume through the inherited handle.
+name: Windows runtime validation
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  image:
+    name: Btrfs image for the runtime validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: install btrfs-progs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq btrfs-progs
+      - name: build the Btrfs image
+        run: sudo scripts/build-fixtures.sh btrfs-images
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-validation-image
+          path: btrfs-images/btrfs-content.img
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-runtime:
+    name: windows runtime validation (delegated parser, raw disk, WinFsp)
+    needs: [image]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: check out sibling repos
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          printf '%s\t%s\t%s\n' \
+            rust-fs-core       "$(pin FS_CORE_URL)" "$(pin FS_CORE_REF)" \
+            rust-fs-btrfs      "$(pin FS_BTRFS_URL)" "$(pin FS_BTRFS_REF)" \
+            winfsp-fs-skeleton "$(pin SKELETON_URL)" "$(pin SKELETON_REF)" \
+            fs-windows-test-harness "$(pin HARNESS_URL)" "$(pin HARNESS_REF)" \
+            winfsp-rs          "$(pin WINFSP_RS_URL)" "$(pin WINFSP_RS_REF)" \
+          | while IFS="$(printf '\t')" read -r name url ref; do
+              echo "cloning $name at $ref"
+              git init --quiet "../$name"
+              git -C "../$name" remote add origin "$url"
+              git -C "../$name" fetch --quiet --depth 1 origin "$ref"
+              git -C "../$name" checkout --quiet FETCH_HEAD
+            done
+
+      - name: install Rust + gnullvm target
+        shell: pwsh
+        run: |
+          rustup install stable
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnullvm
+          rustc --version
+
+      - name: resolve the newest LLVM-MinGW and LLVM
+        id: newest-llvm
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/newest-key.sh llvm x86_64
+
+      - name: keep the verified LLVM archives for when their host is down
+        uses: actions/cache@v4
+        with:
+          path: tmp/kept-downloads
+          key: newest-llvm-x86_64-${{ steps.newest-llvm.outputs.key }}
+          restore-keys: newest-llvm-x86_64-
+
+      - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-llvm.sh x86_64
+
+      - name: install WinFsp (build-time headers + libs)
+        shell: pwsh
+        run: ./scripts/install-winfsp.ps1
+
+      - name: patch fsctl.h for the _ReadWriteBarrier collision
+        shell: pwsh
+        run: |
+          $needle = '    void _ReadWriteBarrier(void);'
+          $replacement = "#pragma push_macro(`"_ReadWriteBarrier`")`n#undef _ReadWriteBarrier`n    void _ReadWriteBarrier(void);`n#pragma pop_macro(`"_ReadWriteBarrier`")"
+          foreach ($f in @(
+            '../winfsp-rs/winfsp-sys/winfsp/inc/winfsp/fsctl.h',
+            'C:\Program Files (x86)\WinFsp\inc\winfsp\fsctl.h'
+          )) {
+            if (-not (Test-Path $f)) { "Skipping (not found): $f"; continue }
+            $content = Get-Content $f -Raw
+            Set-Content -Path $f -Value ($content -replace [regex]::Escape($needle), $replacement) -NoNewline
+            "Patched $f"
+          }
+
+      - name: build the driver (mount)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features mount --target x86_64-pc-windows-gnullvm
+          mkdir -p target/release
+          cp target/x86_64-pc-windows-gnullvm/release/btrfs.exe target/release/btrfs.exe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-validation-image
+          path: btrfs-images
+
+      - name: validate delegated mount on a file image and a raw disk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/validate-delegated-mount.ps1 `
+            -BtrfsExe target/release/btrfs.exe `
+            -Image btrfs-images/btrfs-content.img
