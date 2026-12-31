@@ -75,9 +75,9 @@ mod imp {
         HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
-        CreateRestrictedToken, CreateWellKnownSid, SID_AND_ATTRIBUTES, DISABLE_MAX_PRIVILEGE,
-        PSID, SECURITY_MAX_SID_SIZE, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-        WinAuthenticatedUserSid, WinWorldSid,
+        CopySid, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
+        SID_AND_ATTRIBUTES, TokenGroups, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WinAuthenticatedUserSid, WinWorldSid,
     };
     use windows::Win32::System::Ioctl::{
         DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -282,6 +282,55 @@ mod imp {
                 )
             }
             .context("building the Authenticated Users restricting SID")?;
+            // A restricted token still needs the logon SID (the keep-alive
+            // group beside Everyone) in its restricting list: without it the
+            // loader's early DLL initialization exits with
+            // STATUS_DLL_INIT_FAILED (0xC0000142) in the child.
+            let mut groups_len = 0u32;
+            let _ = unsafe {
+                GetTokenInformation(token, TokenGroups, None, 0, &mut groups_len)
+            };
+            if groups_len == 0 {
+                return Err(anyhow!("sizing the helper token groups failed"));
+            }
+            let mut groups_buf = vec![0u8; groups_len as usize];
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenGroups,
+                    Some(groups_buf.as_mut_ptr() as _),
+                    groups_len,
+                    &mut groups_len,
+                )
+            }
+            .context("reading the helper token groups")?;
+            let group_count = unsafe { *(groups_buf.as_ptr() as *const u32) } as usize;
+            // TOKEN_GROUPS is a u32 count followed, at pointer alignment, by
+            // SID_AND_ATTRIBUTES entries.
+            let group_entries = unsafe {
+                groups_buf
+                    .as_ptr()
+                    .add(size_of::<usize>())
+                    .cast::<SID_AND_ATTRIBUTES>()
+            };
+            let mut logon_sid = Vec::new();
+            for i in 0..group_count {
+                let entry = unsafe { &*group_entries.add(i) };
+                // SE_GROUP_LOGON_ID = 0xC0000000.
+                if entry.Attributes & 0xC000_0000 == 0xC000_0000 {
+                    let len = unsafe { GetLengthSid(entry.Sid) } as usize;
+                    let mut copy = vec![0u8; len];
+                    unsafe {
+                        CopySid(len as u32, PSID(copy.as_mut_ptr().cast()), entry.Sid)
+                    }
+                    .context("copying the helper logon SID")?;
+                    logon_sid = copy;
+                    break;
+                }
+            }
+            if logon_sid.is_empty() {
+                return Err(anyhow!("the helper token has no logon SID"));
+            }
             let sids = [
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(world.as_mut_ptr().cast()),
@@ -289,6 +338,10 @@ mod imp {
                 },
                 SID_AND_ATTRIBUTES {
                     Sid: PSID(auth.as_mut_ptr().cast()),
+                    Attributes: 0,
+                },
+                SID_AND_ATTRIBUTES {
+                    Sid: PSID(logon_sid.as_mut_ptr().cast()),
                     Attributes: 0,
                 },
             ];
