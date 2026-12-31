@@ -87,7 +87,7 @@ mod imp {
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
         InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
-        WaitForSingleObject, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        WaitForSingleObject, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
@@ -348,6 +348,11 @@ mod imp {
             si.StartupInfo.hStdError = std_handles.error;
             si.lpAttributeList = attr_list;
             let mut pi = PROCESS_INFORMATION::default();
+            // DETACHED_PROCESS, not CREATE_NO_WINDOW: under the restricted
+            // token the console-creation path is denied, so a console child
+            // exits with STATUS_DLL_INIT_FAILED (0xC0000142) before main.
+            // The child only uses the inherited standard handles, so it needs
+            // no console at all.
             let started = unsafe {
                 CreateProcessAsUserW(
                     Some(restricted),
@@ -356,7 +361,7 @@ mod imp {
                     None,
                     None,
                     true,
-                    CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
                     None,
                     PCWSTR::null(),
                     &si.StartupInfo as *const STARTUPINFOW,
